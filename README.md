@@ -75,6 +75,23 @@ There is no battery-percentage readout in this build, by design: a buck holds 3.
 
 If the upload fails while the board is asleep, hold **BOOT**, tap **RST**, release BOOT, then upload again.
 
+## Web preview — no e-paper needed
+
+With `WEB_PREVIEW_ENABLED` set to 1 in `include/config.h` (the default), the ESP32 starts an open Wi-Fi access point called `strava-epd` and serves the display as a web page:
+
+1. Flash the firmware (with `include/secrets.h` filled in, as above — the preview still fetches real Strava data over your home Wi-Fi).
+2. On a phone or laptop, join the Wi-Fi network **strava-epd** (no password).
+3. Open **http://192.168.4.1/** in a browser.
+
+The page shows the exact 800×480 image the e-paper panel would show, at native size — 1:1 pixels, no scaling — served as a 1-bit BMP (`/display.bmp`). A **Refresh from Strava** link re-fetches the week and redraws it.
+
+How it works: all the drawing code in `src/main.cpp` now takes an `Adafruit_GFX &`, so `drawFrame()` draws the same frame once to the e-paper and once to an in-memory `GFXcanvas1` (800×480, 1-bit). The web server streams that canvas as a BMP. The e-paper path is unchanged.
+
+Notes:
+- Preview mode stays awake to serve the page, so it does **not** deep sleep. Use USB power, not the 3× AA pack, while previewing.
+- With no panel attached, the e-paper is skipped in preview mode (`WEB_PREVIEW_DRAW_EPAPER` is 0 by default) — e-paper init can stall on the BUSY pin with nothing connected. Once the panel is wired, set it to 1 if you want both the panel and the web page, or set `WEB_PREVIEW_ENABLED` to 0 for normal battery-powered daily operation.
+- The ESP32 is in AP+STA mode in preview: the access point is at 192.168.4.1, while the station still connects to your home Wi-Fi for NTP and Strava.
+
 ## Strava setup
 
 The ESP32 cannot do the browser OAuth flow, so you do it once on your computer and give the device a long-lived refresh token.
@@ -129,8 +146,8 @@ Scopes requested: `read,activity:read_all`. The `activity:read_all` scope is nee
 
 ```
 platformio.ini            PlatformIO + VS Code project (FireBeetle 2 ESP32-E)
-src/main.cpp              All firmware: Wi-Fi, NTP, Strava, calendar, pie chart, sleep
-include/config.h          Pins, timezone, refresh hour, Strava limits (no secrets)
+src/main.cpp              All firmware: Wi-Fi, NTP, Strava, calendar, pie chart, sleep, web preview
+include/config.h          Pins, timezone, refresh hour, Strava limits, web preview (no secrets)
 include/secrets.h.example Copy to secrets.h and fill in (git-ignored)
 scripts/get_strava_token.py  One-time OAuth helper
 docs/sample-layout.webp   Target layout, sample week

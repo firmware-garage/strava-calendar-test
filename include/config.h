@@ -48,6 +48,22 @@
 #define STRAVA_API_BASE "https://www.strava.com/api/v3"
 #define STRAVA_TOKEN_URL "https://www.strava.com/oauth/token"
 
+// ---------- Web preview (no e-paper needed) ----------
+// With WEB_PREVIEW_ENABLED set to 1, the ESP32 starts an open Wi-Fi
+// access point named WEB_PREVIEW_AP_SSID at 192.168.4.1 and serves the
+// exact 800x480 display image at http://192.168.4.1/ (see src/main.cpp).
+// The same drawing code renders to the e-paper and to a web canvas, so
+// the page shows pixel-for-pixel what the panel would show, at native
+// size. Preview mode stays awake to serve the page — use USB power,
+// not the 3x AA pack. Set to 0 for normal battery-powered daily mode.
+// WEB_PREVIEW_DRAW_EPAPER: in preview mode, also draw to the panel.
+// Leave 0 while you have no panel attached — e-paper init can stall
+// waiting on the BUSY pin with nothing connected. Set to 1 once the
+// panel is wired and you want both the panel and the web page.
+#define WEB_PREVIEW_ENABLED 1
+#define WEB_PREVIEW_AP_SSID "strava-epd"
+#define WEB_PREVIEW_DRAW_EPAPER 0
+
 // ---------- Power ----------
 // Wake, fetch, draw, hibernate, then deep sleep until next 6 AM.
 // On a fetch/WiFi error, sleep 1 hour and retry so one bad morning
