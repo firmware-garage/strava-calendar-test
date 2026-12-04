@@ -202,8 +202,13 @@ static String httpGet(const String &url, const String &bearer, int &outCode) {
   http.addHeader("Authorization", "Bearer " + bearer);
   http.addHeader("Accept", "application/json");
   outCode = http.GET();
-  String payload = "";
-  if (outCode == HTTP_CODE_OK) payload = http.getString();
+  // Always read the body, not only on 200: Strava's error JSON is
+  // what tells a 403 apart — e.g. {"resource":"Application",
+  // "field":"Status","code":"Inactive"} means the API app is
+  // deactivated, while a scope problem says something else.
+  // (Previously the body was discarded on non-200, so a 403 gave
+  // no reason at all.)
+  String payload = http.getString();
   http.end();
   return payload;
 }
@@ -298,7 +303,7 @@ static bool fetchWeek(const String &token) {
                String((long)after) + "&per_page=" + String(STRAVA_ACTIVITIES_PER_PAGE);
   String payload = httpGet(url, token, code);
   if (code != HTTP_CODE_OK) {
-    Serial.printf("Strava activities: HTTP %d\n", code);
+    Serial.printf("Strava activities: HTTP %d %s\n", code, payload.c_str());
     lastError = "Strava activities failed";
     return false;
   }

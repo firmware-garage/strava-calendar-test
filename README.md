@@ -119,6 +119,7 @@ What changes in the `esp32s3_supermini` env (see `platformio.ini` and `include/c
 
 - **USB serial:** `ARDUINO_USB_CDC_ON_BOOT=1` and `ARDUINO_USB_MODE=1` are set, and setup waits 2 s after `Serial.begin()`. The S3 has native USB, so without CDC on boot the serial monitor stays blank. If the board does not appear, hold BOOT, tap RST, release BOOT, then upload again.
 - **Power:** treat the Supermini as USB-powered only. It has an RGB LED on GPIO48 and no low-power pad to cut, so it will not match the FireBeetle's AA battery life in daily deep-sleep mode. The web preview mode (staying awake at http://192.168.4.1/) is the natural fit for it.
+- **Partitions:** the `esp32-s3-devkitc-1` board defaults to an 8 MB partition table, which does not fit a 4 MB Supermini — the bootloader rejects it with `partition 3 invalid - offset 0x340000 size 0x330000 exceeds flash chip size 0x400000` and reboots in a loop. This env sets `board_build.partitions = max_app_4MB.csv` (single app partition, no OTA / spiffs) to fix that. Do not use `default.csv` either: its app slots are only 0x140000 each and this firmware is already about 1.16 MB.
 
 Check your own board's silkscreen first — "Supermini" is a generic third-party format, and flash, PSRAM, LED, and regulator details vary by seller.
 
@@ -167,6 +168,7 @@ Scopes requested: `read,activity:read_all`. The `activity:read_all` scope is nee
 | Display stays blank / white | Wiring, or DESPI-C02 RESE switch not on 0.47. Check BUSY is wired — the driver waits on it. |
 | “WiFi failed” on serial | SSID / password in `secrets.h`, or 5 GHz-only network (ESP32 is 2.4 GHz only). |
 | “Strava auth failed” | Client ID / Secret / refresh token wrong, or the token was revoked at strava.com/settings/apps. Re-run `get_strava_token.py`. |
+| “Strava activities failed” with `HTTP 403` on serial | Strava returns 403 for every `/api/v3/*` call when the API app is Inactive. Since 2026 Strava gates API access behind an active subscription on the account that owns the app: no subscription, the app is switched to Inactive, and the token refresh still returns 200 — only the API calls fail. Check the app status at https://www.strava.com/settings/api, subscribe / reactivate there, then re-upload. The serial log now prints Strava's error JSON, e.g. `{"resource":"Application","field":"Status","code":"Inactive"}` confirms this. If the JSON instead complains about a scope, re-authorize with `activity:read_all`. A quick test with a fresh access token: `GET https://www.strava.com/api/v3/athlete` — 403 there too means the app is Inactive, not a scope or endpoint problem. |
 | Totals look low | Private activities need `activity:read_all`. Re-authorize with that scope. |
 | Z2 shows `--` | No power meter on those rides, or no power zones set in Strava. |
 | Upload fails | Board is in deep sleep. Hold BOOT, tap RST, release BOOT, upload. |
