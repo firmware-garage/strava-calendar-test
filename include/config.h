@@ -1,6 +1,8 @@
 #pragma once
-// strava-epd — shared config (no secrets in this file).
-// Secrets live in include/secrets.h (git-ignored). See secrets.h.example.
+// garmin-epd — shared config (no secrets in this file).
+// Settings (Wi-Fi, Garmin key, timezone, second refresh hour) live
+// in Preferences (NVS) and are entered on the web setup page at
+// http://192.168.4.1/setup. There is no secrets.h file any more.
 
 // ---------- Display ----------
 // 7.5" 800x480 B/W. GDEY075T7 driver covers both the Good Display
@@ -56,25 +58,33 @@
 #endif
 
 // ---------- Time ----------
-// America/Chicago. Week starts Sunday. Refresh is once a day at 6:00 AM
-// local time (see sleepUntilNext6am() in main.cpp).
-#define TIMEZONE_STR "CST6CDT,M3.2.0,M11.1.0"  // POSIX TZ for Chicago
+// America/Chicago. Week starts Sunday. Refresh is twice a day —
+// midnight, plus a second refresh at the hour set on the setup page
+// (default 16:00, see DEFAULT_SECOND_REFRESH_HOUR below). These are
+// only the defaults: the stored Preferences values win once the
+// device has been set up (see src/main.cpp "settings").
+#define DEFAULT_TIMEZONE_STR "CST6CDT,M3.2.0,M11.1.0"  // POSIX TZ for Chicago
 #define NTP_SERVER_1 "pool.ntp.org"
 #define NTP_SERVER_2 "time.nist.gov"
-#define REFRESH_HOUR_LOCAL 6  // 6 AM
+#define DEFAULT_SECOND_REFRESH_HOUR 16  // 4 PM; midnight is also a refresh, fixed
 
 // ---------- Units ----------
 // Miles, feet, watts. Change only if you also change the labels in main.cpp.
 #define METERS_PER_MILE 1609.344
 #define METERS_PER_FOOT 0.3048
 
-// ---------- Strava ----------
-// The device fetches only this week's activities (Sunday 00:00 local
-// through now). Strava rate limits are 100 req / 15 min, 1000 / day —
-// this build uses ~1 + N_activities + N_rides calls per wake, well under.
-#define STRAVA_ACTIVITIES_PER_PAGE 50
-#define STRAVA_API_BASE "https://www.strava.com/api/v3"
-#define STRAVA_TOKEN_URL "https://www.strava.com/oauth/token"
+// ---------- Garmin ----------
+// The device fetches only this week's activities (Sunday local date
+// through today, via startDate/endDate). Garmin Personal API: 2 calls
+// per wake (token + activity search), no per-ride calls — Zone 2 time
+// comes from powerTimeInZone_2 in the search summary itself.
+// The business Garmin Connect Developer Program is NOT used here; it
+// is enterprise-only. This build uses the free Personal API for one
+// person's own data (personal API key, entered on the setup page —
+// there is no secrets.h file any more).
+#define GARMIN_ACTIVITIES_PER_PAGE 50
+#define GARMIN_API_BASE "https://personal.connectapi.garmin.com"
+#define GARMIN_TOKEN_URL "https://personal.connectapi.garmin.com/personalapitoken-service/personal-api/personal-api-key/token"
 
 // ---------- Web preview (no e-paper needed) ----------
 // With WEB_PREVIEW_ENABLED set to 1, the ESP32 starts an open Wi-Fi
@@ -89,13 +99,14 @@
 // waiting on the BUSY pin with nothing connected. Set to 1 once the
 // panel is wired and you want both the panel and the web page.
 #define WEB_PREVIEW_ENABLED 1
-#define WEB_PREVIEW_AP_SSID "strava-epd"
+#define WEB_PREVIEW_AP_SSID "garmin-epd"
 #define WEB_PREVIEW_DRAW_EPAPER 0
 
 // ---------- Power ----------
-// Wake, fetch, draw, hibernate, then deep sleep until next 6 AM.
-// On a fetch/WiFi error, sleep 1 hour and retry so one bad morning
-// does not blank the display for a full day.
+// Wake, fetch, draw, hibernate, then deep sleep until the next
+// scheduled refresh (midnight or the second refresh hour).
+// On a fetch/WiFi error, sleep 1 hour and retry so one bad refresh
+// does not blank the display until the next scheduled time.
 #define SLEEP_ON_ERROR_SEC (60 * 60)
 #define WIFI_TIMEOUT_MS 20000
 #define HTTP_TIMEOUT_MS 15000

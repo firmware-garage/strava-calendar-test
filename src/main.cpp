@@ -1,9 +1,11 @@
 /*
- * strava-epd
+ * garmin-epd
  *
  * FireBeetle 2 ESP32-E + 7.5" e-paper (800x480, B/W) + DESPI-C02
- * Shows this week's Strava stats (Sunday start, miles) alongside a
- * generic month calendar. Refreshes once a day at 6 AM, then deep sleeps.
+ * Shows this week's Garmin stats (Sunday start, miles) alongside a
+ * generic month calendar. Refreshes twice a day — midnight, plus a
+ * second refresh at a configurable hour (default 4 PM) — then deep
+ * sleeps between refreshes.
  *
  * Power: 3x AA (4.5 V) -> low-quiescent 3.3 V buck -> FireBeetle 3V3.
  * Do NOT feed 4.5 V straight into 3V3. See README.md "Power".
@@ -15,17 +17,22 @@
  *   Right mid  : CYCLING — max power, Zone 2 time, avg power, longest ride
  *   Right bot  : TIME BY SPORT pie chart, by moving time (not distance)
  *
- * Strava flow (per wake):
- *   1. POST oauth/token with the stored refresh token -> access token
- *   2. GET /athlete/activities?after=<Sunday 00:00 local, as UTC epoch>
- *   3. For each Ride: GET /activities/{id}/zones -> power Z2 seconds
- *      (distribution_buckets[1] for type=="power") and max_watts.
- *      If the summary activity already carries max_watts, that is used
- *      and the extra detail call is skipped.
+ * Garmin flow (per wake) — Garmin Connect Personal API (free, for
+ * individuals; NOT the business Garmin Connect Developer Program,
+ * which is enterprise-only):
+ *   1. POST the stored personal API key to the Personal API token
+ *      endpoint -> 24-hour access token (plain text, not JSON).
+ *      No refresh tokens: a fresh token is fetched on every wake.
+ *   2. GET /activitylist-service/activities/search/activities
+ *      ?startDate=<Sunday, YYYY-MM-DD>&endDate=<today, YYYY-MM-DD>
+ *      The search returns one page of SummarizedActivityDTO records.
+ *      Zone 2 time comes straight from each ride's
+ *      powerTimeInZone_2 field in that same summary — no extra
+ *      per-ride calls, unlike the old Strava version.
  *
  * Web preview (no e-paper needed):
  *   With WEB_PREVIEW_ENABLED in include/config.h (default on), the ESP32
- *   also starts an open Wi-Fi access point "strava-epd" at 192.168.4.1
+ *   also starts an open Wi-Fi access point "garmin-epd" at 192.168.4.1
  *   and serves the exact same 800x480 image as a 1-bit BMP at
  *   http://192.168.4.1/ — the page shows it at native size, 1:1 pixels.
  *   The drawing code below is shared: drawFrame() draws once to the
@@ -60,7 +67,11 @@
 #include <Fonts/FreeSansBold24pt7b.h>
 
 #include "config.h"
-#include "secrets.h"
+#include <Preferences.h>
+// NOTE: there is no include/secrets.h in this project any more.
+// Wi-Fi, the Garmin key, timezone and refresh hour are stored in
+// Preferences (NVS) and entered on the web setup page — see
+// "settings" below and README.md "First-time setup".
 
 // ---------------------------------------------------------------- display
 // GDEY075T7 driver covers the Good Display GDEY075T7 and the Waveshare
@@ -108,7 +119,70 @@ struct WeekStats {
 
 static WeekStats stats;
 static String lastError = "";
+
+// Distinct error shown when the Garmin key is expired or invalid
+// (HTTP 401/403 on the token or activities call). Kept short so it
+// fits drawError's single 12pt line; the preview page adds the
+// "enter a new key in Setup" pointer. The 24-hour access token is
+// auto-renewed on every refresh — only the key itself (max 1 year)
+// needs manual replacement, on the setup page.
+static const char* KEY_EXPIRED_MSG = "Garmin key expired or invalid";
 static struct tm nowLocal;
+
+// ---------------------------------------------------------------- settings
+// Wi-Fi, Garmin key, timezone and the second refresh hour are NOT
+// hard-coded and NOT in a secrets.h file. They live in Preferences
+// (NVS, namespace "garmin-epd") and are entered on the web setup page
+// at http://192.168.4.1/setup — the same pattern as the Portal e-ink
+// calendar (plug in USB, the AP comes up, open the page). The Wi-Fi
+// password and Garmin key are never printed to Serial and never
+// echoed back in the setup form.
+// Refresh schedule (see sleepUntilNextRefresh): twice a day —
+// midnight, plus a second refresh at g_secondRefreshHour (default
+// 16:00, set on the setup page). Midnight is fixed, not a setting.
+static String g_wifiSsid = "";
+static String g_wifiPass = "";
+static String g_garminKey = "";
+static String g_tzStr = DEFAULT_TIMEZONE_STR;
+static int g_secondRefreshHour = DEFAULT_SECOND_REFRESH_HOUR;
+static bool setupMode = false;  // true when no credentials are stored
+static bool rebootPending = false;
+static unsigned long rebootAt = 0;
+// Web-preview auto-refresh: the scheduled instant (epoch) of the last
+// auto refresh, and when the clock was last checked. Checked every
+// 30 s in loop() while preview stays awake.
+static time_t lastAutoRefreshEpoch = 0;
+static unsigned long lastPreviewCheckMs = 0;
+
+static void loadSettings() {
+  Preferences prefs;
+  if (!prefs.begin("garmin-epd", true)) return;  // read-only
+  g_wifiSsid = prefs.getString("wifi_ssid", "");
+  g_wifiPass = prefs.getString("wifi_pass", "");
+  g_garminKey = prefs.getString("garmin_key", "");
+  g_tzStr = prefs.getString("tz", DEFAULT_TIMEZONE_STR);
+  g_secondRefreshHour = prefs.getUChar("refresh2_hr", DEFAULT_SECOND_REFRESH_HOUR);
+  prefs.end();
+  if (g_secondRefreshHour < 0 || g_secondRefreshHour > 23) g_secondRefreshHour = DEFAULT_SECOND_REFRESH_HOUR;
+}
+
+static bool hasCredentials() {
+  return g_wifiSsid.length() > 0 && g_garminKey.length() > 0;
+}
+
+// Escape text for a value="..." attribute in the setup form.
+static String htmlEscape(const String &s) {
+  String out;
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '&') out += "&amp;";
+    else if (c == '<') out += "&lt;";
+    else if (c == '>') out += "&gt;";
+    else if (c == '"') out += "&quot;";
+    else out += c;
+  }
+  return out;
+}
 
 // ---------------------------------------------------------------- helpers
 static double toMiles(double metres) { return metres / METERS_PER_MILE; }
@@ -134,11 +208,11 @@ static String fmtMiles(double metres, int decimals = 1) {
 
 static bool connectWiFi() {
   Serial.print("WiFi: connecting to ");
-  Serial.println(WIFI_SSID);
+  Serial.println(g_wifiSsid);
   // In preview mode keep the access point up alongside the station.
   if (previewEnabled) WiFi.mode(WIFI_AP_STA);
   else WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  WiFi.begin(g_wifiSsid.c_str(), g_wifiPass.c_str());
   unsigned long start = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - start < WIFI_TIMEOUT_MS) {
     delay(250);
@@ -157,7 +231,7 @@ static bool connectWiFi() {
 
 static bool syncTime() {
   configTime(0, 0, NTP_SERVER_1, NTP_SERVER_2);
-  setenv("TZ", TIMEZONE_STR, 1);
+  setenv("TZ", g_tzStr.c_str(), 1);
   tzset();
   // Wait up to 10 s for NTP.
   for (int i = 0; i < 20; i++) {
@@ -190,11 +264,17 @@ static time_t sundayEpoch() {
 
 static time_t saturdayEpoch() { return sundayEpoch() + 6 * 86400; }
 
-// ---------------------------------------------------------------- Strava
+// ---------------------------------------------------------------- Garmin
+// Garmin Connect Personal API (free, for individuals — NOT the business
+// Garmin Connect Developer Program, which is enterprise-only).
+// Auth: a personal API key created on Garmin Connect Web, exchanged for
+// a 24-hour access token. The token endpoint returns the token as
+// plain text, NOT JSON, and there are no refresh tokens: a fresh token
+// is fetched on every wake. See README.md "Garmin setup".
 static String httpGet(const String &url, const String &bearer, int &outCode) {
   WiFiClientSecure client;
   client.setInsecure();  // Simplicity for a personal display. See README
-                         // if you want to pin Strava's cert instead.
+                         // if you want to pin Garmin's cert instead.
   client.setTimeout(HTTP_TIMEOUT_MS / 1000);
   HTTPClient http;
   http.setTimeout(HTTP_TIMEOUT_MS);
@@ -202,130 +282,141 @@ static String httpGet(const String &url, const String &bearer, int &outCode) {
   http.addHeader("Authorization", "Bearer " + bearer);
   http.addHeader("Accept", "application/json");
   outCode = http.GET();
-  // Always read the body, not only on 200: Strava's error JSON is
-  // what tells a 403 apart — e.g. {"resource":"Application",
-  // "field":"Status","code":"Inactive"} means the API app is
-  // deactivated, while a scope problem says something else.
-  // (Previously the body was discarded on non-200, so a 403 gave
-  // no reason at all.)
+  // Always read the body, not only on 200: Garmin's error body is
+  // what tells a 401 (bad/expired key) apart from a 403 or a 400
+  // (bad query parameter). Without it a failed call gives no reason.
   String payload = http.getString();
   http.end();
   return payload;
 }
 
-// Trade the long-lived refresh token for a short-lived access token.
-// Returns "" on failure. If Strava rotates the refresh token, the new
-// one is printed on Serial — update secrets.h and re-upload.
-static String refreshAccessToken() {
+// Exchange the personal API key for a 24-hour access token.
+// Returns "" on failure. The token endpoint returns the token as
+// plain text (not JSON), possibly with trailing whitespace.
+static String fetchGarminAccessToken() {
   WiFiClientSecure client;
   client.setInsecure();
   HTTPClient http;
   http.setTimeout(HTTP_TIMEOUT_MS);
-  http.begin(client, STRAVA_TOKEN_URL);
-  http.addHeader("Content-Type", "application/x-www-form-urlencoded");
-  String body = String("client_id=") + STRAVA_CLIENT_ID +
-                "&client_secret=" + STRAVA_CLIENT_SECRET +
-                "&refresh_token=" + STRAVA_REFRESH_TOKEN +
-                "&grant_type=refresh_token";
-  int code = http.POST(body);
+  http.begin(client, GARMIN_TOKEN_URL);
+  http.addHeader("Authorization", "ApiKey " + g_garminKey);
+  http.addHeader("Accept", "text/plain");
+  int code = http.POST(String());
   String payload = http.getString();
   http.end();
   if (code != HTTP_CODE_OK) {
-    Serial.printf("Strava token: HTTP %d %s\n", code, payload.c_str());
-    lastError = "Strava auth failed";
-    return "";
-  }
-  JsonDocument doc;
-  if (deserializeJson(doc, payload)) {
-    lastError = "Strava auth parse failed";
-    return "";
-  }
-  if (doc["refresh_token"].is<const char*>()) {
-    const char* newRefresh = doc["refresh_token"];
-    if (String(newRefresh) != String(STRAVA_REFRESH_TOKEN)) {
-      Serial.println("NOTE: Strava rotated your refresh token. Update secrets.h:");
-      Serial.println(newRefresh);
+    Serial.printf("Garmin token: HTTP %d %s\n", code, payload.c_str());
+    if (code == 401 || code == 403) {
+      // The key itself is bad or has expired (keys last at most 1
+      // year and cannot be auto-renewed). Say so plainly instead of
+      // a generic auth failure, and point at Setup — a new key is
+      // entered on the setup page, no reflash needed.
+      Serial.println("Garmin token: key expired or invalid — enter a new key in Setup");
+      lastError = KEY_EXPIRED_MSG;
+    } else {
+      lastError = "Garmin auth failed";
     }
+    return "";
   }
-  const char* token = doc["access_token"];
-  if (!token) { lastError = "Strava auth failed"; return ""; }
-  return String(token);
+  payload.trim();
+  if (payload.length() == 0) {
+    Serial.println("Garmin token: empty token in response");
+    lastError = "Garmin auth failed";
+    return "";
+  }
+  return payload;
 }
 
-static String sportGroup(const String &type) {
-  if (type == "Ride" || type == "VirtualRide" || type == "EBikeRide" ||
-      type == "Handcycle" || type == "Velomobile")
+// Sport group from Garmin's activityType.typeKey (a string, e.g.
+// "cycling", "road_biking", "trail_running", "lap_swimming").
+static String sportGroup(const String &typeKey) {
+  if (typeKey == "cycling" || typeKey == "road_biking" ||
+      typeKey == "mountain_biking" || typeKey == "indoor_cycling" ||
+      typeKey == "virtual_ride")
     return "Ride";
-  if (type == "Run" || type == "VirtualRun" || type == "TrailRun")
+  if (typeKey == "running" || typeKey == "trail_running" ||
+      typeKey == "treadmill_running" || typeKey == "track_running" ||
+      typeKey == "indoor_running")
     return "Run";
-  if (type == "Swim") return "Swim";
+  if (typeKey == "swimming" || typeKey == "lap_swimming" ||
+      typeKey == "open_water_swimming")
+    return "Swim";
   return "Other";
 }
 
-// Power Zone 2 seconds for one activity, via GET /activities/{id}/zones.
-// Returns -1 if there is no power data (no power meter / no zones).
-static long fetchPowerZ2Sec(const String &token, long activityId) {
-  int code = 0;
-  String url = String(STRAVA_API_BASE) + "/activities/" + String(activityId) + "/zones";
-  String payload = httpGet(url, token, code);
-  if (code != HTTP_CODE_OK) return -1;
-  JsonDocument doc;
-  if (deserializeJson(doc, payload)) return -1;
-  for (JsonObject zone : doc.as<JsonArray>()) {
-    if (String((const char*)zone["type"]) != "power") continue;
-    JsonArray buckets = zone["distribution_buckets"];
-    // Buckets are ordered by zone: [0]=Z1, [1]=Z2, [2]=Z3, ...
-    if (buckets.size() > 1 && !buckets[1]["time"].isNull()) {
-      return buckets[1]["time"].as<long>();
-    }
-    return -1;
-  }
-  return -1;
-}
-
-// Detailed activity, only used when the summary has no max_watts.
-// Returns max_watts, or -1.
-static long fetchMaxWatts(const String &token, long activityId) {
-  int code = 0;
-  String url = String(STRAVA_API_BASE) + "/activities/" + String(activityId);
-  String payload = httpGet(url, token, code);
-  if (code != HTTP_CODE_OK) return -1;
-  JsonDocument doc;
-  if (deserializeJson(doc, payload)) return -1;
-  if (!doc["max_watts"].isNull()) return doc["max_watts"].as<long>();
-  return -1;
+// Format a local date as YYYY-MM-DD for Garmin's startDate/endDate.
+static String isoDate(const struct tm &d) {
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%04d-%02d-%02d",
+           d.tm_year + 1900, d.tm_mon + 1, d.tm_mday);
+  return String(buf);
 }
 
 static bool fetchWeek(const String &token) {
-  time_t after = sundayEpoch();
+  struct tm sun; time_t su = sundayEpoch(); localtime_r(&su, &sun);
   int code = 0;
-  String url = String(STRAVA_API_BASE) + "/athlete/activities?after=" +
-               String((long)after) + "&per_page=" + String(STRAVA_ACTIVITIES_PER_PAGE);
+  // Activity search, from Garmin's Personal API spec (verified in
+  // garminconnect-js searchActivities, live-verified on a real
+  // account): GET /activitylist-service/activities/search/activities
+  // with startDate/endDate as YYYY-MM-DD (local start date,
+  // inclusive), start = zero-based offset, limit = page size.
+  // Do NOT pass a subtype as activityType — that is a 400; we fetch
+  // all types and group them locally via activityType.typeKey.
+  String url = String(GARMIN_API_BASE) +
+               "/activitylist-service/activities/search/activities" +
+               "?startDate=" + isoDate(sun) +
+               "&endDate=" + isoDate(nowLocal) +
+               "&start=0&limit=" + String(GARMIN_ACTIVITIES_PER_PAGE);
   String payload = httpGet(url, token, code);
   if (code != HTTP_CODE_OK) {
-    Serial.printf("Strava activities: HTTP %d %s\n", code, payload.c_str());
-    lastError = "Strava activities failed";
+    Serial.printf("Garmin activities: HTTP %d %s\n", code, payload.c_str());
+    if (code == 401 || code == 403) {
+      // A 401/403 here with a just-minted token still means the key
+      // is the problem — same distinct error as the token exchange.
+      Serial.println("Garmin activities: key expired or invalid — enter a new key in Setup");
+      lastError = KEY_EXPIRED_MSG;
+    } else {
+      lastError = "Garmin activities failed";
+    }
     return false;
   }
+  // Garmin's SummarizedActivityDTO has ~225 fields per activity
+  // (about 3-4 KB each), far more than this display needs. Parse
+  // only the fields below — without a filter, a full week of
+  // activities would not fit in RAM.
+  JsonDocument filter;
+  filter[0]["distance"] = true;
+  filter[0]["movingDuration"] = true;
+  filter[0]["duration"] = true;
+  filter[0]["elevationGain"] = true;
+  filter[0]["avgPower"] = true;
+  filter[0]["maxPower"] = true;
+  filter[0]["powerTimeInZone_2"] = true;
+  filter[0]["activityType"]["typeKey"] = true;
   JsonDocument doc;
-  if (deserializeJson(doc, payload)) {
-    lastError = "Strava parse failed";
+  DeserializationError err = deserializeJson(doc, payload,
+      DeserializationOption::Filter(filter));
+  if (err) {
+    Serial.printf("Garmin parse failed: %s\n", err.c_str());
+    lastError = "Garmin parse failed";
     return false;
   }
   JsonArray acts = doc.as<JsonArray>();
   stats.activityCount = acts.size();
-  Serial.printf("Strava: %d activities since Sunday\n", stats.activityCount);
+  Serial.printf("Garmin: %d activities since Sunday\n", stats.activityCount);
 
   for (JsonObject a : acts) {
-    // Newer API uses sport_type; older uses type. Prefer sport_type.
-    String type = "";
-    if (a["sport_type"].is<const char*>()) type = (const char*)a["sport_type"];
-    else if (a["type"].is<const char*>()) type = (const char*)a["type"];
-    String group = sportGroup(type);
-    long moving = a["moving_time"].as<long>();
+    // activityType is an object: {"typeKey": "cycling", ...}.
+    String typeKey = "";
+    const char* tk = a["activityType"]["typeKey"];
+    if (tk) typeKey = tk;
+    String group = sportGroup(typeKey);
+    // movingDuration is seconds of moving time. Fall back to the
+    // timer duration if an activity has no movingDuration.
+    long moving = a["movingDuration"].as<long>();
+    if (moving == 0 && !a["duration"].isNull()) moving = a["duration"].as<long>();
     double dist = a["distance"].as<double>();
-    double elev = a["total_elevation_gain"].as<double>();
-    long id = a["id"].as<long>();
+    double elev = a["elevationGain"].as<double>();
 
     stats.totalMovingSec += moving;
     stats.totalDistanceM += dist;
@@ -334,21 +425,23 @@ static bool fetchWeek(const String &token) {
     if (group == "Ride") {
       stats.rideSec += moving; stats.rideDistM += dist; stats.rideCount++;
       if (dist > stats.longestRideM) stats.longestRideM = dist;
-      long mw = -1;
-      if (!a["max_watts"].isNull()) mw = a["max_watts"].as<long>();
-      if (mw < 0 && id > 0) mw = fetchMaxWatts(token, id);
-      if (mw > stats.maxWatts) stats.maxWatts = mw;
-      if (!a["average_watts"].isNull()) {
-        double aw = a["average_watts"].as<double>();
+      if (!a["maxPower"].isNull()) {
+        long mw = a["maxPower"].as<long>();
+        if (mw > stats.maxWatts) stats.maxWatts = mw;
+      }
+      if (!a["avgPower"].isNull()) {
+        double aw = a["avgPower"].as<double>();
         stats.rideAvgWattsSum += aw * moving;
         stats.rideAvgWattsSec += moving;
         stats.hasPower = true;
       }
-      // Z2: one extra call per ride. Rides per week are few, so this
-      // stays well inside Strava's rate limit.
-      if (id > 0) {
-        long z2 = fetchPowerZ2Sec(token, id);
-        if (z2 >= 0) { stats.z2Sec += z2; stats.hasPower = true; }
+      // Zone 2 time comes straight from the summary:
+      // powerTimeInZone_2 is seconds in power zone 2 (Garmin's power
+      // zones). No extra per-ride call, no FIT parsing. If there is
+      // no power meter the field is null and the display shows "--".
+      if (!a["powerTimeInZone_2"].isNull()) {
+        long z2 = a["powerTimeInZone_2"].as<long>();
+        if (z2 > 0) { stats.z2Sec += z2; stats.hasPower = true; }
       }
     } else if (group == "Run") {
       stats.runSec += moving; stats.runDistM += dist;
@@ -361,7 +454,7 @@ static bool fetchWeek(const String &token) {
   return true;
 }
 
-// One full data update: Wi-Fi + NTP + Strava. Stats are reset first so
+// One full data update: Wi-Fi + NTP + Garmin. Stats are reset first so
 // a /refresh does not double-count the week.
 static bool updateData() {
   stats = WeekStats();
@@ -369,7 +462,7 @@ static bool updateData() {
   bool ok = connectWiFi() && syncTime();
   String token = "";
   if (ok) {
-    token = refreshAccessToken();
+    token = fetchGarminAccessToken();
     if (token.length() == 0) ok = false;
   }
   if (ok) ok = fetchWeek(token);
@@ -672,10 +765,16 @@ static void renderAll(bool ok) {
 
 // ---------------------------------------------------------------- web preview
 static void handleRoot() {
+  // In setup mode the preview page is the setup page.
+  if (setupMode) {
+    webServer.sendHeader("Location", "/setup");
+    webServer.send(303, "text/plain", "");
+    return;
+  }
   String html =
     "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
     "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-    "<title>Strava EPD — 800x480 preview</title>"
+    "<title>Garmin EPD — 800x480 preview</title>"
     "<style>body{margin:0;background:#555;font-family:sans-serif;color:#eee}"
     "main{width:800px;margin:24px auto}"
     "img{display:block;width:800px;height:480px;background:#fff;"
@@ -684,16 +783,26 @@ static void handleRoot() {
     "a{color:#fff}</style></head><body><main>"
     "<img src=\"/display.bmp?t=" + String(millis()) + "\" "
     "width=\"800\" height=\"480\" "
-    "alt=\"Strava e-paper display, 800 by 480\">"
+    "alt=\"Garmin e-paper display, 800 by 480\">"
     "<p>This is the exact 800x480 image the e-paper panel would show, "
     "at native size — no scaling. "
-    "<a href=\"/refresh\">Refresh from Strava</a> &nbsp;|&nbsp; "
-    "<a href=\"/display.bmp\">Direct BMP</a></p>"
+    "<a href=\"/refresh\">Refresh from Garmin</a> &nbsp;|&nbsp; "
+    "<a href=\"/display.bmp\">Direct BMP</a> &nbsp;|&nbsp; "
+    "<a href=\"/setup\">Setup</a></p>"
     "<p>Preview mode: the ESP32 stays awake to serve this page. "
     "Use USB power, not the 3x AA pack. "
     "Set WEB_PREVIEW_ENABLED to 0 in include/config.h for normal "
-    "battery-powered daily operation.</p>"
-    "</main></body></html>";
+    "battery-powered daily operation.</p>";
+  if (lastError.length() > 0) {
+    html += "<p>Last update failed: " + htmlEscape(lastError) + ".";
+    if (lastError == KEY_EXPIRED_MSG) {
+      html += " The Garmin key has expired (keys last at most 1 year) "
+              "or is invalid — <a href=\"/setup\">enter a new key in "
+              "Setup</a>. No reflash needed.";
+    }
+    html += "</p>";
+  }
+  html += "</main></body></html>";
   webServer.send(200, "text/html", html);
 }
 
@@ -760,6 +869,128 @@ static void handleRefresh() {
   webServer.send(303, "text/plain", "");
 }
 
+// ---------------------------------------------------------------- setup page
+// GET /setup — the settings form. The Wi-Fi password and Garmin key are
+// never echoed back: those fields are left blank, and blank means
+// "keep the saved value". Only the SSID, timezone and refresh hour
+// are prefilled. Nothing secret is printed to Serial, ever.
+static void handleSetup() {
+  String html =
+    "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+    "<title>Garmin EPD — setup</title>"
+    "<style>body{margin:0;background:#555;font-family:sans-serif;color:#eee}"
+    "main{width:480px;margin:24px auto;background:#444;padding:20px}"
+    "h1{font-size:20px;margin:0 0 4px} p{font-size:14px;line-height:1.4}"
+    "label{display:block;font-size:14px;margin:14px 0 4px}"
+    "input{width:100%;box-sizing:border-box;padding:8px;font-size:15px}"
+    "input[type=submit]{margin-top:18px;background:#222;color:#fff;"
+    "border:1px solid #888;cursor:pointer}"
+    "a{color:#fff}</style></head><body><main>"
+    "<h1>Garmin EPD — setup</h1>"
+    "<p>Settings are stored on the device (Preferences) — nothing is "
+    "hard-coded in the firmware. Wi-Fi SSID saved: " +
+    String(g_wifiSsid.length() > 0 ? "yes" : "no") +
+    ". Garmin key saved: " +
+    String(g_garminKey.length() > 0 ? "yes" : "no") + ".</p>"
+    "<form method=\"POST\" action=\"/save\">"
+    "<label>Wi-Fi SSID</label>"
+    "<input type=\"text\" name=\"ssid\" value=\"" + htmlEscape(g_wifiSsid) + "\" required>"
+    "<label>Wi-Fi password</label>"
+    "<input type=\"password\" name=\"pass\" placeholder=\"Leave blank to keep the saved password\">"
+    "<label>Garmin Personal API key</label>"
+    "<input type=\"password\" name=\"key\" placeholder=\"Leave blank to keep the saved key\">"
+    "<p>Create the key on Garmin Connect Web (Settings &gt; Personal API "
+    "Key), 1 year expiry. It is shown only once — if you lose it, "
+    "delete it there and make a new one. Garmin emails a reminder "
+    "about a week before it expires. Replacing it is just this page: "
+    "paste the new key here and save — no reflash, no file to edit.</p>"
+    "<label>Timezone (POSIX TZ string)</label>"
+    "<input type=\"text\" name=\"tz\" value=\"" + htmlEscape(g_tzStr) + "\">"
+    "<p>Default is America/Chicago. Only change this if you move timezones.</p>"
+    "<label>Second refresh hour (0-23)</label>"
+    "<input type=\"number\" name=\"refresh2_hour\" min=\"0\" max=\"23\" value=\"" +
+    String(g_secondRefreshHour) + "\">"
+    "<p>The display also refreshes at midnight, every day — that time "
+    "is fixed. The second refresh is in the evening so the display "
+    "already shows that day's ride: default 16 (4 PM), since most "
+    "rides finish by about 3 PM. Set it to 0 for midnight only.</p>"
+    "<input type=\"submit\" value=\"Save settings\">"
+    "</form>"
+    "<p><a href=\"/\">Back to the display</a></p>"
+    "<form method=\"POST\" action=\"/clear\" "
+    "onsubmit=\"return confirm('Forget the saved Wi-Fi, Garmin key and settings, and reboot into setup?');\">"
+    "<input type=\"submit\" value=\"Forget saved settings\">"
+    "</form>"
+    "</main></body></html>";
+  webServer.send(200, "text/html", html);
+}
+
+// POST /save — store the form values in Preferences, then reboot so
+// the device comes back up with the new settings and fetches Garmin.
+static void handleSave() {
+  String ssid = webServer.arg("ssid"); ssid.trim();
+  String pass = webServer.arg("pass");  // blank = keep saved password
+  String key = webServer.arg("key"); key.trim();  // blank = keep saved key
+  String tz = webServer.arg("tz"); tz.trim();
+  String hrArg = webServer.arg("refresh2_hour");
+  int hour = hrArg.length() > 0 ? hrArg.toInt() : g_secondRefreshHour;
+
+  String newSsid = ssid.length() > 0 ? ssid : g_wifiSsid;
+  String newPass = pass.length() > 0 ? pass : g_wifiPass;
+  String newKey = key.length() > 0 ? key : g_garminKey;
+  String newTz = tz.length() > 0 ? tz : g_tzStr;
+  if (hour < 0 || hour > 23) hour = g_secondRefreshHour;
+
+  if (newSsid.length() == 0 || newKey.length() == 0) {
+    webServer.send(400, "text/html",
+      "<!DOCTYPE html><html><body><p>Wi-Fi SSID and Garmin key are both "
+      "required. <a href=\"/setup\">Back to setup</a></p></body></html>");
+    return;
+  }
+
+  Preferences prefs;
+  prefs.begin("garmin-epd", false);
+  prefs.putString("wifi_ssid", newSsid);
+  prefs.putString("wifi_pass", newPass);
+  prefs.putString("garmin_key", newKey);
+  prefs.putString("tz", newTz);
+  prefs.putUChar("refresh2_hr", (uint8_t)hour);
+  prefs.end();
+  g_wifiSsid = newSsid; g_wifiPass = newPass; g_garminKey = newKey;
+  g_tzStr = newTz; g_secondRefreshHour = hour;
+  Serial.println("Setup: settings saved.");
+  webServer.send(200, "text/html",
+    "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+    "<meta http-equiv=\"refresh\" content=\"4; url=/\">"
+    "<title>Saved</title></head><body>"
+    "<p>Settings saved. Rebooting — the display will fetch Garmin "
+    "and the preview will be back at "
+    "<a href=\"/\">http://192.168.4.1/</a> in a few seconds.</p>"
+    "</body></html>");
+  rebootPending = true;
+  rebootAt = millis() + 2500;
+}
+
+// POST /clear — forget all saved settings and reboot into setup mode.
+static void handleClear() {
+  Preferences prefs;
+  prefs.begin("garmin-epd", false);
+  prefs.clear();
+  prefs.end();
+  Serial.println("Setup: saved settings cleared.");
+  webServer.send(200, "text/html",
+    "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+    "<meta http-equiv=\"refresh\" content=\"4; url=/setup\">"
+    "<title>Cleared</title></head><body>"
+    "<p>Saved settings forgotten. Rebooting into setup — join the "
+    "garmin-epd network and open "
+    "<a href=\"/setup\">http://192.168.4.1/setup</a>.</p>"
+    "</body></html>");
+  rebootPending = true;
+  rebootAt = millis() + 2500;
+}
+
 static void startWebPreview() {
   // ESP32 SoftAP default address is 192.168.4.1; set it explicitly.
   IPAddress apIP(192, 168, 4, 1);
@@ -774,21 +1005,53 @@ static void startWebPreview() {
   webServer.on("/", HTTP_GET, handleRoot);
   webServer.on("/display.bmp", HTTP_GET, handleBmp);
   webServer.on("/refresh", HTTP_GET, handleRefresh);
+  webServer.on("/setup", HTTP_GET, handleSetup);
+  webServer.on("/save", HTTP_POST, handleSave);
+  webServer.on("/clear", HTTP_POST, handleClear);
   webServer.onNotFound([]() { webServer.send(404, "text/plain", "Not found"); });
   webServer.begin();
 }
 
 // ---------------------------------------------------------------- sleep
-static void goToSleep() {
-  // Sleep until next 6 AM local. Compute from nowLocal.
+// The most recent scheduled refresh instant at or before `now`:
+// today at midnight, or today at the second refresh hour, whichever
+// is later and not in the future. Returns 0 if neither has happened
+// yet today (only possible before midnight, i.e. never in practice —
+// midnight today has always passed once the day has started).
+static time_t latestScheduledRefresh(time_t now) {
+  struct tm lt; localtime_r(&now, &lt);
+  struct tm mid = lt; mid.tm_hour = 0; mid.tm_min = 0; mid.tm_sec = 0;
+  mid.tm_isdst = -1;
+  time_t midT = mktime(&mid);
+  struct tm second = lt; second.tm_hour = g_secondRefreshHour;
+  second.tm_min = 0; second.tm_sec = 0; second.tm_isdst = -1;
+  time_t secT = mktime(&second);
+  time_t latest = 0;
+  if (midT <= now) latest = midT;
+  if (secT <= now && secT > latest) latest = secT;
+  return latest;
+}
+
+// Sleep until the next scheduled refresh: midnight, or the second
+// refresh hour — whichever comes first. After a midnight refresh the
+// device sleeps until the second hour; after the second refresh it
+// sleeps until midnight. If the second hour is 0 (midnight), both
+// times coincide and the device refreshes once a day, at midnight.
+static void sleepUntilNextRefresh() {
   time_t now = mktime(&nowLocal);
-  struct tm next = nowLocal;
-  next.tm_hour = REFRESH_HOUR_LOCAL; next.tm_min = 0; next.tm_sec = 0;
-  next.tm_isdst = -1;
-  time_t nextT = mktime(&next);
-  if (nextT <= now) nextT += 86400;  // already past 6 AM today -> tomorrow
+  struct tm mid = nowLocal; mid.tm_hour = 0; mid.tm_min = 0; mid.tm_sec = 0;
+  mid.tm_isdst = -1;
+  time_t midT = mktime(&mid);
+  if (midT <= now) midT += 86400;  // next midnight
+  struct tm second = nowLocal; second.tm_hour = g_secondRefreshHour;
+  second.tm_min = 0; second.tm_sec = 0; second.tm_isdst = -1;
+  time_t secT = mktime(&second);
+  if (secT <= now) secT += 86400;  // next second refresh
+  time_t nextT = midT < secT ? midT : secT;
   uint64_t sleepUs = (uint64_t)(nextT - now) * 1000000ULL;
-  Serial.printf("Sleeping %.1f hours until next 6 AM\n", (nextT - now) / 3600.0);
+  struct tm nt; localtime_r(&nextT, &nt);
+  Serial.printf("Sleeping %.1f hours until next refresh (%02d:00)\n",
+                (nextT - now) / 3600.0, nt.tm_hour);
   if (epaperEnabled) display.hibernate();  // cut power to the panel drivers
   WiFi.disconnect(true);
   esp_sleep_enable_timer_wakeup(sleepUs);
@@ -813,9 +1076,18 @@ void setup() {
 #else
   delay(500);
 #endif
-  Serial.println("\nstrava-epd starting");
+  Serial.println("\ngarmin-epd starting");
 
-  previewEnabled = WEB_PREVIEW_ENABLED != 0;
+  loadSettings();
+  // No credentials stored yet -> setup mode: bring the AP up and
+  // serve the setup page instead of trying to fetch Garmin data.
+  // (No button-hold trigger: holding BOOT/GPIO0 at reset puts the
+  // chip into the ROM download bootloader, so the sketch never runs.
+  // To get back into setup later, use the Setup link on the preview
+  // page, or the "Forget saved settings" button on the setup page.)
+  setupMode = !hasCredentials();
+
+  previewEnabled = WEB_PREVIEW_ENABLED != 0 || setupMode;
   // Without a panel attached, e-paper init can stall on the BUSY pin,
   // so in preview mode the panel is skipped unless explicitly wanted.
   epaperEnabled = !previewEnabled || WEB_PREVIEW_DRAW_EPAPER != 0;
@@ -830,22 +1102,58 @@ void setup() {
     display.setFullWindow();
   }
 
+  if (setupMode) {
+    lastError = "No setup yet — join garmin-epd, open 192.168.4.1/setup";
+    Serial.println("No Wi-Fi/Garmin credentials stored.");
+    Serial.println("Setup mode: join the garmin-epd network and open http://192.168.4.1/setup");
+    renderAll(false);
+    Serial.println("Web setup running at http://192.168.4.1/setup — staying awake, no deep sleep.");
+    return;  // loop() serves the web server
+  }
+
   bool ok = updateData();
   previewOk = ok;
   renderAll(ok);
+  // Remember which scheduled refresh the boot fetch covers, so the
+  // preview auto-refresh below does not re-fetch for a refresh time
+  // that just passed before boot.
+  lastAutoRefreshEpoch = latestScheduledRefresh(time(nullptr));
 
   Serial.println("Display updated");
   if (previewEnabled) {
     Serial.println("Web preview running at http://192.168.4.1/ — staying awake, no deep sleep.");
+    Serial.println("Preview auto-refreshes at midnight and at the configured second hour.");
     return;  // loop() serves the web server
   }
-  if (ok) goToSleep();
+  if (ok) sleepUntilNextRefresh();
   else sleepOnError();
 }
 
 void loop() {
   if (previewEnabled) {
     webServer.handleClient();
+    if (rebootPending && millis() >= rebootAt) {
+      delay(100);
+      ESP.restart();
+    }
+    // Preview mode stays awake, so re-fetch at the scheduled times
+    // instead of only on manual /refresh. Checked every 30 s: if
+    // the latest scheduled refresh (midnight or the second hour)
+    // is newer than the last auto refresh, fetch and redraw.
+    if (!setupMode && millis() - lastPreviewCheckMs >= 30000) {
+      lastPreviewCheckMs = millis();
+      time_t now = time(nullptr);
+      if (now > 1700000000L) {
+        time_t due = latestScheduledRefresh(now);
+        if (due > 0 && due > lastAutoRefreshEpoch) {
+          lastAutoRefreshEpoch = due;
+          Serial.println("Scheduled refresh time reached — fetching Garmin");
+          bool ok = updateData();
+          previewOk = ok;
+          renderAll(ok);
+        }
+      }
+    }
     delay(2);
   }
   // Never reached in normal mode — setup() ends in deep sleep.

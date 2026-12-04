@@ -1,10 +1,17 @@
-# strava-epd
+# garmin-epd
 
-A daily Strava + calendar display for a desk or wall. Built for VS Code + PlatformIO.
+A daily Garmin + calendar display for a desk or wall. Built for VS Code + PlatformIO.
+
+> This project used to pull its weekly stats from Strava. Strava made
+> its API subscriber-only in June 2026, so the Strava route is dead
+> unless the app owner pays for a subscription. It now uses Garmin's
+> free Personal API instead (see "Garmin setup" below). The display,
+> calendar, and web preview are unchanged — only the data source
+> changed.
 
 **Hardware:** DFRobot FireBeetle 2 ESP32-E + 7.5" e-paper (800×480, black/white) + DESPI-C02 adapter, powered by 3× AA batteries.
 
-**What it shows, once a day at 6 AM:**
+**What it shows, twice a day — at midnight, and at 4 PM (configurable):**
 - Left: a generic month calendar, Sunday start, today highlighted, with the date and day of week in the header
 - Right: this week (Sunday–Saturday, miles) — total distance, total time, elevation
 - Cycling focus: max power this week, hours in Zone 2, avg power, longest ride
@@ -53,10 +60,10 @@ Full notes in [docs/wiring.md](docs/wiring.md).
 
 Rough budget, once-daily refresh:
 - Sleep: ~20–25 µA total (ESP32 + buck + hibernated panel) ≈ 0.6 mAh/day
-- Wake: ~25 s at ~100 mA for Wi-Fi + Strava + full refresh ≈ 0.7 mAh/day
-- Total: ~1.3 mAh/day
+- Wake: ~25 s at ~100 mA for Wi-Fi + Garmin + full refresh ≈ 0.7 mAh per refresh, twice a day ≈ 1.4 mAh/day
+- Total: ~2.0 mAh/day
 
-In practice, with self-discharge, cold, and Wi-Fi retries, expect 9–18 months on a set of alkalines. For reference, the same board + panel runs 6–12 months on a 5000 mAh LiPo at 30-minute refresh, so daily is much easier on battery.
+In practice, with self-discharge, cold, and Wi-Fi retries, expect 6–12 months on a set of alkalines. For reference, the same board + panel runs 6–12 months on a 5000 mAh LiPo at 30-minute refresh, so twice-daily is much easier on battery.
 
 There is no battery-percentage readout in this build, by design: a buck holds 3.3 V constant until the AAs are nearly dead, so a voltage reading would read “full” until it suddenly is not. If you want a low-battery warning, use a buck with a low-battery / power-good output and wire it to a GPIO.
 
@@ -64,33 +71,96 @@ There is no battery-percentage readout in this build, by design: a buck holds 3.
 
 1. Install [VS Code](https://code.visualstudio.com/) and the **PlatformIO IDE** extension.
 2. Clone / download this repo and open the folder in VS Code.
-3. Copy the secrets template:
-   ```bash
-   cp include/secrets.h.example include/secrets.h
-   ```
-   Fill in `include/secrets.h` (see Strava setup below). `secrets.h` is git-ignored — never commit it.
+3. There is no secrets file to fill in any more — Wi-Fi, the Garmin key, timezone and refresh hour are entered on the device's web setup page after flashing (see "First-time setup" below). Do not create a `secrets.h`: the firmware does not read one.
 4. Plug the FireBeetle in over USB-C.
 5. In VS Code: **PlatformIO: Upload** (or `pio run -t upload` in the terminal).
-6. Open the serial monitor at 115200 to watch the first fetch. On success the display draws, then the board deep sleeps until 6 AM tomorrow. On failure it draws an error box and retries in 1 hour.
+6. Open the serial monitor at 115200. On first boot the board has no settings yet, so it comes up in setup mode (see below) instead of fetching. Once set up, on success the display draws, then the board deep sleeps until the next scheduled refresh (midnight or the second refresh hour). On failure it draws an error box and retries in 1 hour.
 
 If the upload fails while the board is asleep, hold **BOOT**, tap **RST**, release BOOT, then upload again.
 
+## First-time setup — web setup page
+
+No Wi-Fi password, Garmin key, or other setting is hard-coded into
+the firmware. Settings are stored in Preferences (NVS) on the device
+and entered on a web page served by the ESP32 itself — the same
+pattern as the Portal e-ink calendar (plug in USB, the access point
+comes up, open the page).
+
+**First boot (no settings stored yet):**
+1. Flash the firmware and power the board over USB.
+2. The board starts its open Wi-Fi access point **`garmin-epd`** and serves the setup page instead of fetching Garmin data. The e-paper (if attached) shows a "No setup yet" message.
+3. On a phone or laptop, join the Wi-Fi network **garmin-epd** (no password).
+4. Open **http://192.168.4.1/setup** in a browser (the preview page at `/` redirects there in setup mode).
+5. Enter the settings and press **Save settings**. The device reboots and fetches Garmin.
+
+**Fields on the setup page (`/setup`):**
+
+| Field | What it is | Default |
+|---|---|---|
+| Wi-Fi SSID | Your home Wi-Fi network name | — (required) |
+| Wi-Fi password | Your home Wi-Fi password | — (required; stored, never shown back) |
+| Garmin Personal API key | From Garmin Connect Web > Settings > Personal API Key, 1 year expiry, shown only once | — (required; stored, never shown back) |
+| Timezone | POSIX TZ string, e.g. `CST6CDT,M3.2.0,M11.1.0` for America/Chicago | America/Chicago |
+| Second refresh hour (0–23) | Evening refresh hour; see "Refresh schedule" below | 16 (4 PM) |
+
+The Wi-Fi password and Garmin key fields are always blank in the
+form — blank means "keep the saved value" — and neither is ever
+printed to Serial or shown on the preview page. Only the SSID,
+timezone and refresh hour are prefilled.
+
+**Changing settings later:** with the preview access point up
+(the default `WEB_PREVIEW_ENABLED` = 1), join **garmin-epd**, open
+http://192.168.4.1/ and use the **Setup** link, or go straight to
+http://192.168.4.1/setup. In normal battery mode the access point is
+not up, so use preview mode (USB power) to change settings. The
+setup page also has a **Forget saved settings** button, which clears
+Preferences and reboots back into setup mode.
+
+**No button-hold trigger:** holding BOOT (GPIO0) at reset puts the
+chip into the ROM download bootloader, so the sketch never runs —
+a button hold cannot open setup. The triggers are: missing
+credentials at boot, the Setup link / `/setup` route while the
+access point is up, and "Forget saved settings".
+
+**Refresh schedule:** the display refreshes twice a day — at
+**midnight** (fixed, rolls the day over and picks up any new Garmin
+activities) and at the **second refresh hour** (default 16:00, set on
+the setup page). Most rides finish by about 3 PM, so the 4 PM
+refresh means the evening display already reflects that day's ride.
+In battery mode the device deep-sleeps between refreshes, waking for
+whichever comes next. In preview mode, which stays awake, it checks
+the clock every 30 seconds and re-fetches at those times, as well as
+on manual Refresh. Setting the second hour to 0 means midnight only
+— one refresh a day.
+
+**More than one device on the same home Wi-Fi:** no special
+provision is needed. On the home network each device is a normal
+DHCP client (no fixed IP), each keeps its own Preferences, and the
+Garmin token exchange is stateless per request (a fresh 24-hour
+token per refresh, no refresh token to race over), so two devices
+pulling the same Garmin account just make duplicate reads. No mDNS
+or custom hostname is used. The only shared identifier is the
+preview access point: every device in setup/preview broadcasts the
+same SSID **`garmin-epd`** at 192.168.4.1, so set up one device at a
+time — if two are in setup at once, a phone joining `garmin-epd`
+may land on either one.
+
 ## Web preview — no e-paper needed
 
-With `WEB_PREVIEW_ENABLED` set to 1 in `include/config.h` (the default), the ESP32 starts an open Wi-Fi access point called `strava-epd` and serves the display as a web page:
+With `WEB_PREVIEW_ENABLED` set to 1 in `include/config.h` (the default), the ESP32 starts an open Wi-Fi access point called `garmin-epd` and serves the display as a web page:
 
-1. Flash the firmware (with `include/secrets.h` filled in, as above — the preview still fetches real Strava data over your home Wi-Fi).
-2. On a phone or laptop, join the Wi-Fi network **strava-epd** (no password).
+1. Flash the firmware (with `include/secrets.h` filled in, as above — the preview still fetches real Garmin data over your home Wi-Fi).
+2. On a phone or laptop, join the Wi-Fi network **garmin-epd** (no password).
 3. Open **http://192.168.4.1/** in a browser.
 
-The page shows the exact 800×480 image the e-paper panel would show, at native size — 1:1 pixels, no scaling — served as a 1-bit BMP (`/display.bmp`). A **Refresh from Strava** link re-fetches the week and redraws it.
+The page shows the exact 800×480 image the e-paper panel would show, at native size — 1:1 pixels, no scaling — served as a 1-bit BMP (`/display.bmp`). A **Refresh from Garmin** link re-fetches the week and redraws it, and a **Setup** link opens the setup page. In preview mode the display also re-fetches by itself at the scheduled refresh times (midnight and the second refresh hour), not only on manual Refresh.
 
 How it works: all the drawing code in `src/main.cpp` now takes an `Adafruit_GFX &`, so `drawFrame()` draws the same frame once to the e-paper and once to an in-memory `GFXcanvas1` (800×480, 1-bit). The web server streams that canvas as a BMP. The e-paper path is unchanged.
 
 Notes:
 - Preview mode stays awake to serve the page, so it does **not** deep sleep. Use USB power, not the 3× AA pack, while previewing.
 - With no panel attached, the e-paper is skipped in preview mode (`WEB_PREVIEW_DRAW_EPAPER` is 0 by default) — e-paper init can stall on the BUSY pin with nothing connected. Once the panel is wired, set it to 1 if you want both the panel and the web page, or set `WEB_PREVIEW_ENABLED` to 0 for normal battery-powered daily operation.
-- The ESP32 is in AP+STA mode in preview: the access point is at 192.168.4.1, while the station still connects to your home Wi-Fi for NTP and Strava.
+- The ESP32 is in AP+STA mode in preview: the access point is at 192.168.4.1, while the station still connects to your home Wi-Fi for NTP and Garmin. The preview access point is now called `garmin-epd` (it used to be `strava-epd`).
 
 ## ESP32-S3 Supermini build
 
@@ -123,41 +193,78 @@ What changes in the `esp32s3_supermini` env (see `platformio.ini` and `include/c
 
 Check your own board's silkscreen first — "Supermini" is a generic third-party format, and flash, PSRAM, LED, and regulator details vary by seller.
 
-## Strava setup
+## Garmin setup
 
-The ESP32 cannot do the browser OAuth flow, so you do it once on your computer and give the device a long-lived refresh token.
+This build uses Garmin's **Personal API** — free, for one person's own
+data, no application or approval step. It does **not** use the business
+Garmin Connect Developer Program, which is enterprise-only and does not
+support personal use.
 
-1. Create an API app at https://www.strava.com/settings/api
-   - Application Name: `strava-epd`
-   - Category: Visualisation
-   - Website: `http://localhost`
-   - Authorization Callback Domain: `localhost`
-   - Note the Client ID and Client Secret.
-2. Run the helper:
-   ```bash
-   pip install requests
-   python3 scripts/get_strava_token.py
-   ```
-   Paste your Client ID / Secret, open the printed URL, click Authorize, then paste the redirected `http://localhost/?code=...` URL back in.
-3. Copy the printed `refresh_token` into `include/secrets.h` as `STRAVA_REFRESH_TOKEN`, with the Client ID / Secret alongside it.
-4. Re-upload. On every wake the device trades the refresh token for a fresh access token.
+The ESP32 cannot do a browser login, so you create a personal API key
+once on your computer and give it to the device:
 
-Scopes requested: `read,activity:read_all`. The `activity:read_all` scope is needed if any of your activities are private; without it, private activities are invisible to the API and your totals will be low.
+1. Sign in to Garmin Connect on the web (connect.garmin.com).
+2. Open the Personal API Key page (Garmin Connect Web > Settings >
+   Personal API Key, or connect.garmin.com/app/settings/personalApiToken).
+3. Select **Create Key**, read and accept the terms, choose an
+   expiration period — pick **1 year**, the longest — and select Create.
+4. Copy the key immediately: it is shown only once. Treat it like a
+   password. If you lose it, delete it on Garmin Connect Web and
+   generate a new one. Garmin emails you about a week before it
+   expires.
+5. Enter the key on the device's setup page (see "First-time setup"
+   above) — no file to edit, no re-upload needed just to change the key.
+6. Save — the device reboots and fetches. On every wake after that
+   the device exchanges the key for a fresh 24-hour access token (the
+   token endpoint returns the token as plain text, not JSON; there are
+   no refresh tokens).
+
+### Key expiry — no permanent key exists
+
+A Personal API key lasts at most **1 year** (30 / 90 / 180 days /
+1 year, chosen at creation). It is shown only once and cannot be
+auto-renewed — creating a new one is a manual, logged-in Garmin
+Connect Web flow. Only the annual key rotation is manual: the
+24-hour access token **is** auto-renewed by the firmware on each
+refresh.
+
+- **Reminder:** Garmin emails you about a week before the key
+  expires. Note the creation date when you make the key — the expiry
+  is 1 year from then.
+- **When it expires:** the next refresh fails with HTTP 401/403 and
+  the display and preview page show a distinct error — **"Garmin key
+  expired or invalid"** — instead of a generic auth failure, and the
+  serial log says the key expired or invalid. The display keeps the
+  last good image and retries in 1 hour, as with any failed refresh.
+- **Replacing it:** create a new key on Garmin Connect Web, join the
+  `garmin-epd` network, open http://192.168.4.1/setup, paste the new
+  key into the Garmin key field (blank means keep the saved key, so
+  a new value overwrites it), and save. No reflash, no file to edit.
+
+Optional check first, on your computer:
+```bash
+pip install requests
+python3 scripts/get_garmin_token.py
+```
+Paste the key when prompted. It prints this week's activities as the
+ESP32 will see them — date, type, distance, moving time, elevation,
+avg/max power, Zone 2 seconds — so you can confirm the numbers before
+flashing.
 
 ### How the numbers are computed
 
-- **Week:** Sunday 00:00 America/Chicago through now. Computed on-device from NTP time.
-- **Total distance / time / elevation:** summed from `GET /athlete/activities?after=<Sunday epoch>`.
-- **Max power:** the highest `max_watts` across this week's rides. The summary list usually carries it; if not, the device fetches the detailed activity.
-- **Zone 2 time:** for each ride, `GET /activities/{id}/zones` and sums `distribution_buckets[1].time` for `type == "power"` (bucket 1 is Zone 2 in your Strava power zones). Requires a power meter. If there is no power data, the display shows `--`.
-- **Pie chart:** by `moving_time` per sport, not distance. That is why a 1-hour swim still shows up next to a 6-hour ride. Sport mapping: Ride / VirtualRide / EBikeRide → Cycling, Run / VirtualRun / TrailRun → Running, Swim → Swimming, everything else → Other.
-- **Rate limits:** Strava allows 100 requests / 15 min and 1000 / day. This build uses about 1 + number-of-activities + number-of-rides calls per day, well under.
+- **Week:** Sunday (local date) through today. Computed on-device from NTP time.
+- **Total distance / time / elevation:** summed from `GET /activitylist-service/activities/search/activities?startDate=<Sunday>&endDate=<today>` on `https://personal.connectapi.garmin.com` — one page of `SummarizedActivityDTO` records, with `distance` (metres), `movingDuration` (seconds), `elevationGain` (metres).
+- **Max power:** the highest `maxPower` across this week's rides. **Avg power:** `avgPower` weighted by each ride's `movingDuration`.
+- **Zone 2 time:** summed from each ride's `powerTimeInZone_2` field in the same search summary — seconds in power zone 2, using Garmin's power zones. No extra per-ride calls and no FIT parsing, unlike the old Strava version (which needed a zones call per ride). Requires a power meter; if a ride has no power data the fields are null and the display shows `--`.
+- **Pie chart:** by `movingDuration` per sport, not distance. That is why a 1-hour swim still shows up next to a 6-hour ride. Sport mapping from `activityType.typeKey`: cycling / road_biking / mountain_biking / indoor_cycling / virtual_ride → Cycling, running / trail_running / treadmill_running / track_running / indoor_running → Running, swimming / lap_swimming / open_water_swimming → Swimming, everything else → Other.
+- **Calls:** 2 per wake (token + activity search). Garmin publishes no rate limit for the Personal API; 2 calls a day is far inside any reasonable limit.
 
 ## Changing things
 
 - **Units:** miles / feet / watts are in `include/config.h` and the labels in `src/main.cpp`. Change both together.
 - **Week start:** Sunday is hard-coded in `sundayEpoch()` in `src/main.cpp`. For Monday, subtract `(tm_wday + 6) % 7` days instead of `tm_wday`.
-- **Refresh time:** `REFRESH_HOUR_LOCAL` in `include/config.h` (default 6 AM). The device sleeps until the next 6 AM after each successful refresh.
+- **Refresh schedule:** midnight (fixed) plus a second refresh hour, default 16 (4 PM), set on the setup page (`/setup`) and stored in Preferences. `DEFAULT_SECOND_REFRESH_HOUR` in `include/config.h` is only the default used before the device has been set up. In battery mode the device sleeps until the next of the two times after each successful refresh.
 - **Panel variant:** if your panel is the older GDEW075T7 (EK79655), change the driver in `src/main.cpp` from `GxEPD2_750_GDEY075T7` to `GxEPD2_750_T7` and rebuild.
 - **Layout:** `drawHeader()`, `drawCalendar()`, and `drawStatsAndPie()` in `src/main.cpp` own the 800×480 layout. The sample image in `docs/sample-layout.webp` is the target to match.
 
@@ -166,11 +273,13 @@ Scopes requested: `read,activity:read_all`. The `activity:read_all` scope is nee
 | Symptom | Likely cause |
 |---|---|
 | Display stays blank / white | Wiring, or DESPI-C02 RESE switch not on 0.47. Check BUSY is wired — the driver waits on it. |
-| “WiFi failed” on serial | SSID / password in `secrets.h`, or 5 GHz-only network (ESP32 is 2.4 GHz only). |
-| “Strava auth failed” | Client ID / Secret / refresh token wrong, or the token was revoked at strava.com/settings/apps. Re-run `get_strava_token.py`. |
-| “Strava activities failed” with `HTTP 403` on serial | Strava returns 403 for every `/api/v3/*` call when the API app is Inactive. Since 2026 Strava gates API access behind an active subscription on the account that owns the app: no subscription, the app is switched to Inactive, and the token refresh still returns 200 — only the API calls fail. Check the app status at https://www.strava.com/settings/api, subscribe / reactivate there, then re-upload. The serial log now prints Strava's error JSON, e.g. `{"resource":"Application","field":"Status","code":"Inactive"}` confirms this. If the JSON instead complains about a scope, re-authorize with `activity:read_all`. A quick test with a fresh access token: `GET https://www.strava.com/api/v3/athlete` — 403 there too means the app is Inactive, not a scope or endpoint problem. |
-| Totals look low | Private activities need `activity:read_all`. Re-authorize with that scope. |
-| Z2 shows `--` | No power meter on those rides, or no power zones set in Strava. |
+| “WiFi failed” on serial | SSID / password saved on the setup page (Preferences), or 5 GHz-only network (ESP32 is 2.4 GHz only). |
+| “Garmin key expired or invalid” | The Personal API key is bad, deleted, or has expired (max 1 year, see "Key expiry" above). The serial log prints the HTTP code (401/403) and Garmin's error body. Create a new key on Garmin Connect Web and paste it into the Garmin key field on the setup page — no reflash. |
+| “Garmin auth failed” | The token exchange failed for another reason (not 401/403). The serial log prints the HTTP code and Garmin's error body. A 400 on the token call usually means the `Authorization: ApiKey ...` header is malformed. |
+| “Garmin activities failed” | The token worked but the search did not. The serial log prints the HTTP code and Garmin's error body — a 400 here usually means a bad query parameter (the code only sends `startDate`, `endDate`, `start`, `limit`). A 401/403 here shows the distinct "Garmin key expired or invalid" error instead. Test the same query with `scripts/get_garmin_token.py` on your computer. |
+| “Garmin parse failed” | Garmin returned something the ESP32 could not parse (or nothing at all). Check the serial log for the HTTP code first. |
+| Totals look low / empty week | The search only returns activities that started between Sunday and today (local dates). Activities recorded on a device that has not synced to Garmin Connect yet are not in the API at all. |
+| Z2 shows `--` | No power meter on those rides, or no power zones set in Garmin Connect. Zone 2 here is Garmin's power zones, not Strava's, so the numbers can differ slightly from what Strava used to show. |
 | Upload fails | Board is in deep sleep. Hold BOOT, tap RST, release BOOT, upload. |
 | Short battery life | Generic DevKit, an added LED, or a buck with high quiescent current. See Power above. |
 
@@ -178,10 +287,10 @@ Scopes requested: `read,activity:read_all`. The `activity:read_all` scope is nee
 
 ```
 platformio.ini            PlatformIO + VS Code project (FireBeetle 2 ESP32-E)
-src/main.cpp              All firmware: Wi-Fi, NTP, Strava, calendar, pie chart, sleep, web preview
-include/config.h          Pins, timezone, refresh hour, Strava limits, web preview (no secrets)
-include/secrets.h.example Copy to secrets.h and fill in (git-ignored)
-scripts/get_strava_token.py  One-time OAuth helper
+src/main.cpp              All firmware: Wi-Fi, NTP, Garmin, calendar, pie chart, sleep, web preview
+include/config.h          Pins, timezone, refresh hour, Garmin limits, web preview (no secrets)
+include/secrets.h.example Note only: secrets.h is gone — settings live in Preferences, entered on the setup page
+scripts/get_garmin_token.py  Garmin Personal API key check + week preview
 docs/sample-layout.webp   Target layout, sample week
 docs/wiring.md            Wiring + low-power notes
 ```
