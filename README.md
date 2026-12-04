@@ -92,6 +92,36 @@ Notes:
 - With no panel attached, the e-paper is skipped in preview mode (`WEB_PREVIEW_DRAW_EPAPER` is 0 by default) — e-paper init can stall on the BUSY pin with nothing connected. Once the panel is wired, set it to 1 if you want both the panel and the web page, or set `WEB_PREVIEW_ENABLED` to 0 for normal battery-powered daily operation.
 - The ESP32 is in AP+STA mode in preview: the access point is at 192.168.4.1, while the station still connects to your home Wi-Fi for NTP and Strava.
 
+## ESP32-S3 Supermini build
+
+The FireBeetle build above is the battery build. The same code also builds for an ESP32-S3 Supermini, as a USB-powered preview / development board — it is **not** a drop-in swap:
+
+```bash
+pio run -e esp32s3_supermini
+pio run -t upload -e esp32s3_supermini
+```
+
+What changes in the `esp32s3_supermini` env (see `platformio.ini` and `include/config.h`):
+
+- **Board:** there is no official Supermini board in PlatformIO, so it uses `esp32-s3-devkitc-1`. Assumes the common ESP32-S3FH4R2 board: 4 MB flash, 2 MB QSPI PSRAM. Check your chip marking if yours differs.
+- **Pins:** the FireBeetle pins do not exist on the Supermini headers. Only GPIO 1–13, 43, and 44 are on the headers; 14, 18, and 21 are back solder pads, and 22/23 are not broken out at all. The S3 wiring uses header pins only, on the default SPI bus:
+
+| DESPI-C02 | ESP32-S3 Supermini |
+|---|---|
+| BUSY | GPIO 5 |
+| RES | GPIO 4 |
+| D/C | GPIO 2 |
+| CS | GPIO 10 |
+| SCK | GPIO 12 |
+| SDI (MOSI) | GPIO 11 |
+| GND | GND |
+| 3.3V | 3V3 |
+
+- **USB serial:** `ARDUINO_USB_CDC_ON_BOOT=1` and `ARDUINO_USB_MODE=1` are set, and setup waits 2 s after `Serial.begin()`. The S3 has native USB, so without CDC on boot the serial monitor stays blank. If the board does not appear, hold BOOT, tap RST, release BOOT, then upload again.
+- **Power:** treat the Supermini as USB-powered only. It has an RGB LED on GPIO48 and no low-power pad to cut, so it will not match the FireBeetle's AA battery life in daily deep-sleep mode. The web preview mode (staying awake at http://192.168.4.1/) is the natural fit for it.
+
+Check your own board's silkscreen first — "Supermini" is a generic third-party format, and flash, PSRAM, LED, and regulator details vary by seller.
+
 ## Strava setup
 
 The ESP32 cannot do the browser OAuth flow, so you do it once on your computer and give the device a long-lived refresh token.

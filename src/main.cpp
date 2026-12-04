@@ -801,7 +801,13 @@ static void sleepOnError() {
 // ---------------------------------------------------------------- main
 void setup() {
   Serial.begin(115200);
+#ifdef BOARD_ESP32S3_SUPERMINI
+  // S3 native USB CDC needs a moment before the first prints, or the
+  // early serial output is lost.
+  delay(2000);
+#else
   delay(500);
+#endif
   Serial.println("\nstrava-epd starting");
 
   previewEnabled = WEB_PREVIEW_ENABLED != 0;

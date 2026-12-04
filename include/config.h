@@ -10,7 +10,8 @@
 #define DISPLAY_WIDTH 800
 #define DISPLAY_HEIGHT 480
 
-// DESPI-C02 -> FireBeetle 2 ESP32-E (verified wiring, lmarzen/esp32-weather-epd)
+// DESPI-C02 wiring depends on the board (see platformio.ini envs).
+// FireBeetle 2 ESP32-E (default):
 //   DESPI-C02 BUSY -> GPIO 14
 //   DESPI-C02 RES  -> GPIO 21
 //   DESPI-C02 D/C  -> GPIO 22
@@ -20,12 +21,39 @@
 //   DESPI-C02 GND  -> GND
 //   DESPI-C02 3.3V -> 3V3
 //   DESPI-C02 RESE switch -> 0.47
+//
+// ESP32-S3 Supermini (BOARD_ESP32S3_SUPERMINI, env esp32s3_supermini):
+//   The FireBeetle pins do not exist on the Supermini headers — only
+//   GPIO 1-13, 43 and 44 are on the headers; 14, 18 and 21 are back
+//   solder pads, and 22/23 are not broken out at all. This remap uses
+//   header pins only, on the default FSPI bus (SCK 12, MOSI 11, SS 10):
+//   DESPI-C02 BUSY -> GPIO 5
+//   DESPI-C02 RES  -> GPIO 4
+//   DESPI-C02 D/C  -> GPIO 2
+//   DESPI-C02 CS   -> GPIO 10
+//   DESPI-C02 SCK  -> GPIO 12
+//   DESPI-C02 SDI  -> GPIO 11 (MOSI)
+//   DESPI-C02 GND  -> GND
+//   DESPI-C02 3.3V -> 3V3
+//   DESPI-C02 RESE switch -> 0.47
+//   All of these are safe, non-strapping header pins. Check your own
+//   board's silkscreen first — "Supermini" is a generic third-party
+//   format, not an official Espressif board, and variants differ.
+#ifdef BOARD_ESP32S3_SUPERMINI
+#define EPD_CS_PIN 10
+#define EPD_DC_PIN 2
+#define EPD_RST_PIN 4
+#define EPD_BUSY_PIN 5
+#define EPD_SCK_PIN 12
+#define EPD_MOSI_PIN 11
+#else
 #define EPD_CS_PIN 13
 #define EPD_DC_PIN 22
 #define EPD_RST_PIN 21
 #define EPD_BUSY_PIN 14
 #define EPD_SCK_PIN 18
 #define EPD_MOSI_PIN 23
+#endif
 
 // ---------- Time ----------
 // America/Chicago. Week starts Sunday. Refresh is once a day at 6:00 AM
