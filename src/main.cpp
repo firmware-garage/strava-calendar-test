@@ -633,15 +633,21 @@ static void drawCalendar(Adafruit_GFX &gfx, int x, int y, int w, int h) {
     int idx = startWd + d - 1;
     int col = idx % 7, row = idx / 7;
     int cx = gridX + col * cellW, cy = gridY + row * cellH;
-    gfx.drawRect(cx, cy, cellW, cellH, GxEPD_BLACK);
     if (d == today) {
       gfx.fillRect(cx, cy, cellW, cellH, GxEPD_BLACK);
       gfx.setTextColor(GxEPD_WHITE);
     } else {
       gfx.setTextColor(GxEPD_BLACK);
     }
-    gfx.setCursor(cx + 14, cy + cellH / 2 + 5);
-    gfx.printf("%d", d);
+    // Centre the number in its cell, measured rather than fixed
+    // at +14: two-digit dates were sitting left of centre while
+    // single digits looked centred.
+    char numBuf[4];
+    snprintf(numBuf, sizeof(numBuf), "%d", d);
+    int16_t nbx, nby; uint16_t nbw, nbh;
+    gfx.getTextBounds(numBuf, 0, 0, &nbx, &nby, &nbw, &nbh);
+    gfx.setCursor(cx + (cellW - nbw) / 2, cy + cellH / 2 + 5);
+    gfx.print(numBuf);
     gfx.setTextColor(GxEPD_BLACK);
     // Dot in the lower right corner of any day with an activity.
     // The day number is top-left, so the dot cannot run into it.
@@ -651,6 +657,25 @@ static void drawCalendar(Adafruit_GFX &gfx, int x, int y, int w, int h) {
       uint16_t dotCol = (d == nowLocal.tm_mday) ? GxEPD_WHITE : GxEPD_BLACK;
       gfx.fillCircle(cx + cellW - 9, cy + cellH - 9, 3, dotCol);
     }
+  }
+  // Grid, drawn once as shared lines: one vertical line per column
+  // boundary (8 lines) and one horizontal line per row boundary.
+  // The old code drew a rect per day, so every interior divider
+  // was two 1px lines 1px apart (2px thick) while the outside
+  // edges were a single 1px line — exactly the thin-outside /
+  // thick-inside pattern on the 1st and every exterior box. Now
+  // every line is drawn once, so all of them are 1px. The full
+  // grid is drawn, including the empty cells before the 1st and
+  // after the last day, so the calendar reads as one grid.
+  // Lines go down after the numbers: they sit on cell boundaries,
+  // and the centred numbers and dots do not reach them.
+  for (int c = 0; c <= 7; c++) {
+    gfx.drawLine(gridX + c * cellW, gridY,
+                 gridX + c * cellW, gridY + rows0 * cellH, GxEPD_BLACK);
+  }
+  for (int r = 0; r <= rows0; r++) {
+    gfx.drawLine(gridX, gridY + r * cellH,
+                 gridX + 7 * cellW, gridY + r * cellH, GxEPD_BLACK);
   }
   // No footer note: the highlighted day is self-evident, and the
   // note used to overlap the last calendar row.
@@ -737,7 +762,9 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
   char elevBuf[24]; snprintf(elevBuf, sizeof(elevBuf), "%d ft", (int)toFeet(stats.totalElevationM));
   row2("Elevation", String(elevBuf));
 
-  gfx.drawLine(cx, cy, x + w - 18, cy, GxEPD_BLACK);
+  // Upper line 2px higher, so the space above the letters matches
+  // the space below them.
+  gfx.drawLine(cx, cy - 2, x + w - 18, cy - 2, GxEPD_BLACK);
   cy += 6;
   gfx.setFont(&FreeSansBold12pt7b);
   // Baseline +14 (was +16) and the upper line 2px higher: the
@@ -775,7 +802,8 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
             stats.longestRideM > 0 ? fmtMiles(stats.longestRideM) : "--");
   cy += 52;
 
-  gfx.drawLine(cx, cy, x + w - 18, cy, GxEPD_BLACK);
+  // Upper line 2px higher, same as Cycling.
+  gfx.drawLine(cx, cy - 2, x + w - 18, cy - 2, GxEPD_BLACK);
   cy += 6;
   gfx.setFont(&FreeSansBold12pt7b);
   // Same as Cycling: word up so the "y" in "by" clears the line.
@@ -798,7 +826,11 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
   if (total > 0) {
     double a = -M_PI / 2;  // start at top
     struct Slice { long sec; int pattern; };
-    Slice slices[4] = {{stats.rideSec, 0}, {stats.runSec, 1}, {stats.swimSec, 2}, {stats.otherSec, 3}};
+    // Triathlon order around the ring, starting at the top: Swim,
+    // Ride, Run, then Other. Patterns stay with the sport (Ride
+    // solid, Run hatch, Swim dots, Other white), so the legend
+    // swatches still match their slices.
+    Slice slices[4] = {{stats.swimSec, 2}, {stats.rideSec, 0}, {stats.runSec, 1}, {stats.otherSec, 3}};
     for (auto &s : slices) {
       if (s.sec <= 0) continue;
       double span = 2 * M_PI * (double)s.sec / (double)total;
@@ -866,9 +898,9 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
     gfx.print(fieldBuf);
     ly += 20;
   };
-  if (stats.rideSec > 0) legendRow(0, "Cycling", stats.rideSec, stats.rideDistM);
-  if (stats.runSec > 0) legendRow(1, "Running", stats.runSec, stats.runDistM);
-  if (stats.swimSec > 0) legendRow(2, "Swimming", stats.swimSec, stats.swimDistM);
+  if (stats.swimSec > 0) legendRow(2, "Swim", stats.swimSec, stats.swimDistM);
+  if (stats.rideSec > 0) legendRow(0, "Ride", stats.rideSec, stats.rideDistM);
+  if (stats.runSec > 0) legendRow(1, "Run", stats.runSec, stats.runDistM);
   if (stats.otherSec > 0) legendRow(3, "Other", stats.otherSec, 0);
   if (total == 0) {
     gfx.setFont(&FreeSans9pt7b);
