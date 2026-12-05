@@ -558,7 +558,7 @@ static void drawHeader(Adafruit_GFX &gfx) {
   int h12 = nowLocal.tm_hour % 12;
   if (h12 == 0) h12 = 12;
   char updBuf[48];
-  snprintf(updBuf, sizeof(updBuf), "Updated %d:%02d %s  |  3x AA",
+  snprintf(updBuf, sizeof(updBuf), "Updated %d:%02d %s",
            h12, nowLocal.tm_min, nowLocal.tm_hour < 12 ? "AM" : "PM");
   gfx.setFont(&FreeSans12pt7b);
   gfx.getTextBounds(updBuf, 0, 0, &bx, &by, &bw, &bh);
@@ -624,9 +624,8 @@ static void drawCalendar(Adafruit_GFX &gfx, int x, int y, int w, int h) {
     gfx.printf("%d", d);
     gfx.setTextColor(GxEPD_BLACK);
   }
-  gfx.setFont(&FreeSans9pt7b);
-  gfx.setCursor(x + 16, y + h - 12);
-  gfx.print("• Today highlighted");
+  // No footer note: the highlighted day is self-evident, and the
+  // note used to overlap the last calendar row.
 }
 
 // Fill a pie slice from angle a0 to a1 (radians) with a B/W pattern:
@@ -665,12 +664,9 @@ static void fillSlice(Adafruit_GFX &gfx, int cx, int cy, int r, double a0, doubl
 }
 
 static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
-  // Budget for the 364px-tall panel (was badly over: the old code
-  // stacked THIS WEEK + CYCLING + TIME BY SPORT with fixed 30-44px
-  // steps, so the pie centre ended up below the panel bottom and
-  // the pie blob overlapped the footer note). Now each section is
-  // sized to fit: THIS WEEK ~110, CYCLING ~96, TIME BY SPORT the
-  // rest (~140), with the footer note at y+h-12 kept clear.
+  // Budget for the 364px-tall panel: THIS WEEK ~110, CYCLING ~86
+  // (12pt header), TIME BY SPORT the rest, pie radius sized to
+  // the space left. No footer notes — they crowded the panel.
   gfx.drawRect(x, y, w, h, GxEPD_BLACK);
   int cx = x + 18;
   int cy = y + 14;
@@ -698,10 +694,10 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
   cy += 4;
   gfx.drawLine(cx, cy, x + w - 18, cy, GxEPD_BLACK);
   cy += 8;
-  gfx.setFont(&FreeSansBold18pt7b);
-  gfx.setCursor(cx, cy + 22); gfx.print("CYCLING");
-  gfx.drawLine(cx, cy + 30, x + w - 18, cy + 30, GxEPD_BLACK);
-  cy += 38;
+  gfx.setFont(&FreeSansBold12pt7b);
+  gfx.setCursor(cx, cy + 16); gfx.print("CYCLING");
+  gfx.drawLine(cx, cy + 22, x + w - 18, cy + 22, GxEPD_BLACK);
+  cy += 28;
 
   // 2x2 grid: each cell is half the panel wide, label on the left,
   // value right-aligned inside its own cell. The old fixed columns
@@ -732,12 +728,10 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
   cy += 4;
   gfx.drawLine(cx, cy, x + w - 18, cy, GxEPD_BLACK);
   cy += 8;
-  gfx.setFont(&FreeSansBold18pt7b);
-  gfx.setCursor(cx, cy + 22); gfx.print("TIME BY SPORT");
-  // No "— by moving time" subtitle here: at cx+218 it overlapped
-  // the title. The footer note already says "by moving time".
-  gfx.drawLine(cx, cy + 30, x + w - 18, cy + 30, GxEPD_BLACK);
-  cy += 38;
+  gfx.setFont(&FreeSansBold12pt7b);
+  gfx.setCursor(cx, cy + 16); gfx.print("TIME BY SPORT");
+  gfx.drawLine(cx, cy + 22, x + w - 18, cy + 22, GxEPD_BLACK);
+  cy += 28;
 
   // Pie chart, by moving time. Slices with 0 are skipped, so a
   // ride-only week shows a single solid slice. Radius is sized to
@@ -790,9 +784,9 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
     gfx.setCursor(lx, ly + 9);
     gfx.print("No activities yet this week.");
   }
-  gfx.setFont(&FreeSans9pt7b);
-  gfx.setCursor(cx, y + h - 12);
-  gfx.print("Data: moving time - All values for week");
+  // No footer note here either — the pie is by moving time and
+  // the values are all for this week; the note just crowded the
+  // bottom of the panel.
 }
 
 static void drawError(Adafruit_GFX &gfx, const String &msg) {
