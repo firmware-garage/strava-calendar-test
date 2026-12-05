@@ -643,47 +643,51 @@ static void drawCalendar(Adafruit_GFX &gfx, int x, int y, int w, int h) {
     gfx.setTextColor(GxEPD_BLACK);
     // Dot in the lower right corner of any day with an activity.
     // The day number is top-left, so the dot cannot run into it.
+    // Today's cell is black, so a black dot would vanish — use
+    // a white dot on the current day instead.
     if (d >= 1 && d <= 31 && activityDays[d]) {
-      gfx.fillCircle(cx + cellW - 9, cy + cellH - 9, 3, GxEPD_BLACK);
+      uint16_t dotCol = (d == nowLocal.tm_mday) ? GxEPD_WHITE : GxEPD_BLACK;
+      gfx.fillCircle(cx + cellW - 9, cy + cellH - 9, 3, dotCol);
     }
   }
   // No footer note: the highlighted day is self-evident, and the
   // note used to overlap the last calendar row.
 }
 
-// Fill a pie slice from angle a0 to a1 (radians) with a B/W pattern:
+// Donut slice, from angle a0 to a1 (radians), between rIn and rOut.
+// 1-bit e-paper has no colour, so slices are told apart by pattern:
 // 0 = solid black, 1 = diagonal hatch, 2 = dotted, 3 = white w/ outline.
-static void fillSlice(Adafruit_GFX &gfx, int cx, int cy, int r, double a0, double a1, int pattern) {
-  const int steps = 40;
-  for (int i = 0; i < steps; i++) {
-    double aA = a0 + (a1 - a0) * i / steps;
-    double aB = a0 + (a1 - a0) * (i + 1) / steps;
-    int x1 = cx + (int)(r * cos(aA)), y1 = cy + (int)(r * sin(aA));
-    int x2 = cx + (int)(r * cos(aB)), y2 = cy + (int)(r * sin(aB));
-    if (pattern == 0) {
-      gfx.fillTriangle(cx, cy, x1, y1, x2, y2, GxEPD_BLACK);
-    } else if (pattern == 3) {
-      gfx.fillTriangle(cx, cy, x1, y1, x2, y2, GxEPD_WHITE);
-      gfx.drawTriangle(cx, cy, x1, y1, x2, y2, GxEPD_BLACK);
-    } else {
-      // Hatch / dots: fill white first, then overlay the pattern by
-      // drawing short lines/dots inside the triangle's bounding box is
-      // expensive, so draw the triangle outline and a few hatch lines.
-      gfx.fillTriangle(cx, cy, x1, y1, x2, y2, GxEPD_WHITE);
-      gfx.drawTriangle(cx, cy, x1, y1, x2, y2, GxEPD_BLACK);
-      if (pattern == 1) {
-        // Diagonal hatch across the slice edge.
-        gfx.drawLine((x1 + cx) / 2, (y1 + cy) / 2, (x2 + cx) / 2, (y2 + cy) / 2, GxEPD_BLACK);
-      } else {
-        gfx.fillCircle((x1 + x2 + cx) / 3, (y1 + y2 + cy) / 3, 2, GxEPD_BLACK);
-      }
+// The old filled pie failed at this: hatch was a single line and
+// dots were a single dot per slice, so a 3-sport week read as a
+// black blob with white cutouts. A donut fixes two things at once:
+// the patterns are real (sampled per pixel across the whole slice)
+// and the ring uses far less black ink, so the chart stops
+// dominating the panel. The centre stays empty white.
+static void fillDonutSlice(Adafruit_GFX &gfx, int cx, int cy, int rOut, int rIn,
+                           double a0, double a1, int pattern) {
+  for (int y = cy - rOut; y <= cy + rOut; y++) {
+    for (int x = cx - rOut; x <= cx + rOut; x++) {
+      int dx = x - cx, dy = y - cy;
+      int r2 = dx * dx + dy * dy;
+      if (r2 > rOut * rOut || r2 < rIn * rIn) continue;
+      double a = atan2((double)dy, (double)dx);
+      while (a < a0) a += 2 * M_PI;
+      if (a >= a1) continue;
+      bool on = false;
+      if (pattern == 0) on = true;
+      else if (pattern == 1) on = ((x + y) % 6 == 0);
+      else if (pattern == 2) on = ((x % 6 == 0) && (y % 6 == 0));
+      else on = false;  // pattern 3: white, outline only
+      if (on) gfx.drawPixel(x, y, GxEPD_BLACK);
     }
   }
-  // Re-draw the arc edge so slices stay crisp.
-  for (int i = 0; i <= steps; i++) {
-    double a = a0 + (a1 - a0) * i / steps;
-    gfx.drawPixel(cx + (int)(r * cos(a)), cy + (int)(r * sin(a)), GxEPD_BLACK);
-  }
+  // Radial divider lines, inner and outer arcs.
+  int x0o = cx + (int)(rOut * cos(a0)), y0o = cy + (int)(rOut * sin(a0));
+  int x0i = cx + (int)(rIn * cos(a0)), y0i = cy + (int)(rIn * sin(a0));
+  int x1o = cx + (int)(rOut * cos(a1)), y1o = cy + (int)(rOut * sin(a1));
+  int x1i = cx + (int)(rIn * cos(a1)), y1i = cy + (int)(rIn * sin(a1));
+  gfx.drawLine(x0i, y0i, x0o, y0o, GxEPD_BLACK);
+  gfx.drawLine(x1i, y1i, x1o, y1o, GxEPD_BLACK);
 }
 
 static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
@@ -731,13 +735,13 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
   char elevBuf[24]; snprintf(elevBuf, sizeof(elevBuf), "%d ft", (int)toFeet(stats.totalElevationM));
   row2("Elevation", String(elevBuf));
 
-  cy += 4;
+  cy += 2;
   gfx.drawLine(cx, cy, x + w - 18, cy, GxEPD_BLACK);
-  cy += 8;
+  cy += 6;
   gfx.setFont(&FreeSansBold12pt7b);
   gfx.setCursor(cx, cy + 16); gfx.print("Cycling");
   gfx.drawLine(cx, cy + 22, x + w - 18, cy + 22, GxEPD_BLACK);
-  cy += 28;
+  cy += 26;
 
   // 2x2 grid, label stacked above value in each half-width cell:
   // label in 9pt, value in 12pt bold below it, both left-aligned.
@@ -745,43 +749,49 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
   // ("Max Powe500 W") because the label itself was wider than the
   // gap to the value. Stacked, a value has the full cell width.
   int halfW = (w - 36) / 2;
+  // Rows are 52px now (was 48): label at +12, value at +36, so the
+  // value no longer crowds the label above it. The extra height is
+  // paid for by the tighter section gaps above/below, so the pie
+  // and legend below still fit the panel.
   auto cycleCell = [&](int cellX, const char* label, const String &value) {
     gfx.setFont(&FreeSans9pt7b);
-    gfx.setCursor(cellX, cy + 13);
+    gfx.setCursor(cellX, cy + 12);
     gfx.print(label);
     gfx.setFont(&FreeSansBold12pt7b);
-    gfx.setCursor(cellX, cy + 34);
+    gfx.setCursor(cellX, cy + 36);
     gfx.print(value);
   };
   cycleCell(cx, "Max Power",
             stats.hasPower || stats.maxWatts > 0 ? String(stats.maxWatts) + " W" : "--");
   cycleCell(cx + halfW, "Zone 2 Time",
             stats.z2Sec > 0 ? fmtHours1dp(stats.z2Sec) : "--");
-  cy += 48;
+  cy += 52;
   cycleCell(cx, "Avg Power",
             stats.rideAvgWattsSec > 0
               ? String((int)(stats.rideAvgWattsSum / stats.rideAvgWattsSec)) + " W" : "--");
   cycleCell(cx + halfW, "Longest Ride",
             stats.longestRideM > 0 ? fmtMiles(stats.longestRideM) : "--");
-  cy += 48;
+  cy += 52;
 
-  cy += 4;
+  cy += 2;
   gfx.drawLine(cx, cy, x + w - 18, cy, GxEPD_BLACK);
-  cy += 8;
+  cy += 6;
   gfx.setFont(&FreeSansBold12pt7b);
   gfx.setCursor(cx, cy + 16); gfx.print("Time by sport");
   gfx.drawLine(cx, cy + 22, x + w - 18, cy + 22, GxEPD_BLACK);
-  cy += 28;
+  cy += 26;
 
-  // Pie chart, by moving time. Slices with 0 are skipped, so a
-  // ride-only week shows a single solid slice. Radius is sized to
-  // the space left above the footer note, not a fixed 58.
+  // Donut chart, by moving time. Slices with 0 are skipped, so a
+  // ride-only week shows a single solid ring. Radius is sized to
+  // the space left, not a fixed 58; inner radius is 55% of outer,
+  // so the ring is thick enough for the hatch/dot patterns to read.
   long total = stats.rideSec + stats.runSec + stats.swimSec + stats.otherSec;
   int pieTop = cy;
   int pieAvail = (y + h - 20) - pieTop;
   int pr = pieAvail / 2 - 4;
   if (pr > 48) pr = 48;
   if (pr < 28) pr = 28;
+  int prIn = pr * 55 / 100;
   int px = cx + pr + 6, py = pieTop + pr + 4;
   if (total > 0) {
     double a = -M_PI / 2;  // start at top
@@ -790,12 +800,14 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
     for (auto &s : slices) {
       if (s.sec <= 0) continue;
       double span = 2 * M_PI * (double)s.sec / (double)total;
-      fillSlice(gfx, px, py, pr, a, a + span, s.pattern);
+      fillDonutSlice(gfx, px, py, pr, prIn, a, a + span, s.pattern);
       a += span;
     }
     gfx.drawCircle(px, py, pr, GxEPD_BLACK);
+    gfx.drawCircle(px, py, prIn, GxEPD_BLACK);
   } else {
     gfx.drawCircle(px, py, pr, GxEPD_BLACK);
+    gfx.drawCircle(px, py, prIn, GxEPD_BLACK);
     gfx.setFont(&FreeSans9pt7b);
     gfx.setCursor(px - 28, py + 4); gfx.print("No rides");
   }
@@ -806,13 +818,30 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
   int lx = px + pr + 14, ly = pieTop + 6;
   gfx.setFont(&FreeSans9pt7b);
   auto legendRow = [&](int pattern, const char* name, long sec, double distM) {
+    // Swatch matches the donut slice pattern: solid, hatch, dots,
+    // or white outline.
     if (pattern == 0) gfx.fillRect(lx, ly, 14, 10, GxEPD_BLACK);
     else gfx.drawRect(lx, ly, 14, 10, GxEPD_BLACK);
-    if (pattern == 1) gfx.drawLine(lx, ly + 10, lx + 14, ly, GxEPD_BLACK);
-    if (pattern == 2) gfx.fillCircle(lx + 7, ly + 5, 2, GxEPD_BLACK);
+    if (pattern == 1) {
+      gfx.drawLine(lx + 2, ly + 10, lx + 12, ly, GxEPD_BLACK);
+      gfx.drawLine(lx + 7, ly + 10, lx + 14, ly + 3, GxEPD_BLACK);
+    }
+    if (pattern == 2) {
+      gfx.fillCircle(lx + 4, ly + 5, 1, GxEPD_BLACK);
+      gfx.fillCircle(lx + 10, ly + 5, 1, GxEPD_BLACK);
+    }
+    // Sport name stays left-justified; the numbers are right-
+    // justified to the panel's right edge, so the columns line up.
     gfx.setCursor(lx + 20, ly + 9);
+    gfx.print(name);
     int pct = total > 0 ? (int)(100.0 * sec / total + 0.5) : 0;
-    gfx.printf("%s %s, %s, %d%%", name, fmtHours(sec).c_str(), fmtMiles(distM).c_str(), pct);
+    char dataBuf[48];
+    snprintf(dataBuf, sizeof(dataBuf), "%s, %s, %d%%",
+             fmtHours(sec).c_str(), fmtMiles(distM).c_str(), pct);
+    int16_t bx, by; uint16_t bw, bh;
+    gfx.getTextBounds(dataBuf, 0, 0, &bx, &by, &bw, &bh);
+    gfx.setCursor(x + w - 18 - bw, ly + 9);
+    gfx.print(dataBuf);
     ly += 20;
   };
   if (stats.rideSec > 0) legendRow(0, "Cycling", stats.rideSec, stats.rideDistM);
