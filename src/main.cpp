@@ -330,7 +330,10 @@ static String httpGet(const String &url, const String &bearer, int &outCode) {
   http.begin(client, url);
   http.addHeader("Authorization", "Bearer " + bearer);
   http.addHeader("Accept", "application/json");
+  unsigned long t0 = millis();
   outCode = http.GET();
+  Serial.printf("Garmin GET: HTTP %d in %lu ms, error: %s\n",
+                outCode, millis() - t0, http.errorToString(outCode).c_str());
   // Always read the body, not only on 200: Garmin's error body is
   // what tells a 401 (bad/expired key) apart from a 403 or a 400
   // (bad query parameter). Without it a failed call gives no reason.
@@ -339,18 +342,56 @@ static String httpGet(const String &url, const String &bearer, int &outCode) {
   return payload;
 }
 
+// Diagnostic probe: a plain HTTPS GET to the Garmin API base
+// URL, before the token POST. The base URL has no page, so a
+// working connection returns 404 — that still proves DNS + TLS
+// to this host work. If this also returns -1, the problem is
+// DNS/TLS to the host in general, not the token POST itself.
+// Added Dec 4, 2026, while the token exchange returned HTTP -1
+// on the ESP32 (STA-only, Pi-hole and timeout already ruled out)
+// while the same key worked from a PC on the same network.
+static void probeGarminHost() {
+  Serial.print("Garmin probe: DNS server is ");
+  Serial.println(WiFi.dnsIP());
+  IPAddress garminIP;
+  int dnsRes = WiFi.hostByName("personal.connectapi.garmin.com", garminIP);
+  Serial.printf("Garmin probe: hostByName = %d, IP = %s\n",
+                dnsRes, garminIP.toString().c_str());
+  Serial.printf("Garmin probe: free heap %u, max alloc %u\n",
+                ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+  WiFiClientSecure client;
+  client.setInsecure();
+  client.setTimeout(HTTP_TIMEOUT_MS / 1000);
+  HTTPClient http;
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  unsigned long t0 = millis();
+  http.begin(client, String(GARMIN_API_BASE) + "/");
+  int code = http.GET();
+  unsigned long elapsed = millis() - t0;
+  Serial.printf("Garmin probe: GET / -> HTTP %d in %lu ms, error: %s\n",
+                code, elapsed, http.errorToString(code).c_str());
+  http.end();
+  Serial.printf("Garmin probe: free heap after %u\n", ESP.getFreeHeap());
+}
+
 // Exchange the personal API key for a 24-hour access token.
 // Returns "" on failure. The token endpoint returns the token as
 // plain text (not JSON), possibly with trailing whitespace.
 static String fetchGarminAccessToken() {
+  probeGarminHost();
   WiFiClientSecure client;
   client.setInsecure();
+  client.setTimeout(HTTP_TIMEOUT_MS / 1000);
   HTTPClient http;
   http.setTimeout(HTTP_TIMEOUT_MS);
   http.begin(client, GARMIN_TOKEN_URL);
   http.addHeader("Authorization", "ApiKey " + g_garminKey);
   http.addHeader("Accept", "text/plain");
+  unsigned long t0 = millis();
   int code = http.POST(String());
+  unsigned long elapsed = millis() - t0;
+  Serial.printf("Garmin token: HTTP %d in %lu ms, error: %s\n",
+                code, elapsed, http.errorToString(code).c_str());
   String payload = http.getString();
   http.end();
   if (code != HTTP_CODE_OK) {
