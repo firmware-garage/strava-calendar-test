@@ -402,6 +402,40 @@ static void probeGarminHost() {
                   code2, millis() - t2, http2.errorToString(code2).c_str());
     http2.end();
   }
+  // Cloudflare vs Garmin: HTTPS GET to www.cloudflare.com, also
+  // behind Cloudflare. If this fails like Garmin, the ESP32 TLS
+  // handshake is being rejected by Cloudflare in general. If
+  // this works, the failure is Garmin-specific.
+  {
+    WiFiClientSecure client3;
+    client3.setInsecure();
+    client3.setTimeout(HTTP_TIMEOUT_MS / 1000);
+    HTTPClient http3;
+    http3.setTimeout(HTTP_TIMEOUT_MS);
+    unsigned long t3 = millis();
+    http3.begin(client3, "https://www.cloudflare.com/");
+    int code3 = http3.GET();
+    Serial.printf("Garmin probe: GET https://www.cloudflare.com/ -> HTTP %d in %lu ms, error: %s\n",
+                  code3, millis() - t3, http3.errorToString(code3).c_str());
+    http3.end();
+  }
+  // Direct TLS connect, bypassing HTTPClient: WiFiClientSecure
+  // straight to the Garmin hostname. If this fails, the TLS
+  // handshake itself fails, not something HTTPClient does.
+  // If this connects, HTTPClient is the problem, not TLS.
+  {
+    WiFiClientSecure direct;
+    direct.setInsecure();
+    direct.setTimeout(HTTP_TIMEOUT_MS / 1000);
+    unsigned long t4 = millis();
+    bool ok = direct.connect("personal.connectapi.garmin.com", 443);
+    Serial.printf("Garmin probe: direct TLS connect to personal.connectapi.garmin.com:443 connected=%d in %lu ms\n",
+                  ok ? 1 : 0, millis() - t4);
+    if (ok) direct.stop();
+    char errBuf[128];
+    int err = direct.lastError(errBuf, sizeof(errBuf));
+    Serial.printf("Garmin probe: direct TLS lastError=%d %s\n", err, errBuf);
+  }
   Serial.printf("Garmin probe: free heap after %u\n", ESP.getFreeHeap());
 }
 
