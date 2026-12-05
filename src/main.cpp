@@ -190,6 +190,12 @@ static String previewBaseUrl() {
 }
 static bool rebootPending = false;
 static unsigned long rebootAt = 0;
+// /refresh is handled asynchronously (see handleRefresh): the web
+// handler only sets this flag and redirects, and loop() does the
+// fetch. Doing the fetch inside the handler blocked the web server
+// for seconds and Chrome showed ERR_CONNECTION_RESET, even though
+// the fetch itself succeeded.
+static bool refreshRequested = false;
 // Web-preview auto-refresh: the scheduled instant (epoch) of the last
 // auto refresh, and when the clock was last checked. Checked every
 // 30 s in loop() while preview stays awake.
@@ -516,20 +522,22 @@ static int daysInMonth(int y, int m) {  // m: 0-11
 
 static void drawHeader(Adafruit_GFX &gfx) {
   gfx.drawRect(16, 12, 768, 72, GxEPD_BLACK);
-  gfx.setFont(&FreeSansBold24pt7b);
+  // Date at 18pt, not 24pt: at 24pt "Friday, December 4, 2026"
+  // ran past x=468 and over the week range. At 18pt it ends well
+  // before the right-aligned week range.
+  gfx.setFont(&FreeSansBold18pt7b);
   gfx.setTextColor(GxEPD_BLACK);
-  gfx.setCursor(32, 58);
+  gfx.setCursor(32, 52);
   gfx.printf("%s, %s %d, %d", DAY_NAMES[nowLocal.tm_wday],
                   MONTH_NAMES[nowLocal.tm_mon], nowLocal.tm_mday,
                   nowLocal.tm_year + 1900);
-  // Right-aligned week range + updated time.
+  // Week range + updated time, right-aligned to x=768 (inside the
+  // box, right edge 784 minus 16 margin) using text bounds, so a
+  // long date on the left can never run into them.
   struct tm sat; time_t s = saturdayEpoch(); localtime_r(&s, &sat);
   struct tm sun; time_t su = sundayEpoch(); localtime_r(&su, &sun);
-  gfx.setFont(&FreeSansBold12pt7b);
-  gfx.setCursor(468, 42);
   char weekBuf[64];
   snprintf(weekBuf, sizeof(weekBuf), "Week: Sun %s %d - Sat %s %d, %d",
-           // Short month names
            (sun.tm_mon == 0 ? "Jan" : sun.tm_mon == 1 ? "Feb" : sun.tm_mon == 2 ? "Mar" :
             sun.tm_mon == 3 ? "Apr" : sun.tm_mon == 4 ? "May" : sun.tm_mon == 5 ? "Jun" :
             sun.tm_mon == 6 ? "Jul" : sun.tm_mon == 7 ? "Aug" : sun.tm_mon == 8 ? "Sep" :
@@ -540,10 +548,22 @@ static void drawHeader(Adafruit_GFX &gfx) {
             sat.tm_mon == 6 ? "Jul" : sat.tm_mon == 7 ? "Aug" : sat.tm_mon == 8 ? "Sep" :
             sat.tm_mon == 9 ? "Oct" : sat.tm_mon == 10 ? "Nov" : "Dec"),
            sat.tm_mday, sat.tm_year + 1900);
+  int16_t bx, by; uint16_t bw, bh;
+  gfx.setFont(&FreeSansBold12pt7b);
+  gfx.getTextBounds(weekBuf, 0, 0, &bx, &by, &bw, &bh);
+  gfx.setCursor(768 - bw, 42);
   gfx.print(weekBuf);
+  // AM/PM from the actual hour — the old code hardcoded "AM", so
+  // 10:30 PM showed as "10:30 AM".
+  int h12 = nowLocal.tm_hour % 12;
+  if (h12 == 0) h12 = 12;
+  char updBuf[48];
+  snprintf(updBuf, sizeof(updBuf), "Updated %d:%02d %s  |  3x AA",
+           h12, nowLocal.tm_min, nowLocal.tm_hour < 12 ? "AM" : "PM");
   gfx.setFont(&FreeSans12pt7b);
-  gfx.setCursor(468, 68);
-  gfx.printf("Updated %d:%02d AM  |  3x AA", nowLocal.tm_hour == 0 ? 12 : (nowLocal.tm_hour > 12 ? nowLocal.tm_hour - 12 : nowLocal.tm_hour), nowLocal.tm_min);
+  gfx.getTextBounds(updBuf, 0, 0, &bx, &by, &bw, &bh);
+  gfx.setCursor(768 - bw, 68);
+  gfx.print(updBuf);
 }
 
 static void drawCalendar(Adafruit_GFX &gfx, int x, int y, int w, int h) {
@@ -560,7 +580,19 @@ static void drawCalendar(Adafruit_GFX &gfx, int x, int y, int w, int h) {
   // Weekday header, Sunday first.
   const char* wd[] = {"Su","Mo","Tu","We","Th","Fr","Sa"};
   int gridX = x + 16, gridY = y + 66;
-  int cellW = (w - 32) / 7, cellH = 52;
+  int cellW = (w - 32) / 7;
+  // Cell height was a fixed 52, so a 5- or 6-row month ran past the
+  // panel and the "Today highlighted" note at y+h-12 overlapped the
+  // last row. Size the cells to the rows this month actually needs.
+  int dim0 = daysInMonth(year, mon);
+  struct tm first0 = nowLocal;
+  first0.tm_mday = 1; first0.tm_hour = 0; first0.tm_min = 0; first0.tm_sec = 0;
+  first0.tm_isdst = -1;
+  mktime(&first0);
+  int rows0 = (first0.tm_wday + dim0 + 6) / 7;
+  int cellH = (h - 92 - 20) / rows0;
+  if (cellH > 52) cellH = 52;
+  if (cellH < 34) cellH = 34;
   gfx.setFont(&FreeSansBold12pt7b);
   for (int i = 0; i < 7; i++) {
     gfx.setCursor(gridX + i * cellW + 14, gridY + 18);
@@ -588,7 +620,7 @@ static void drawCalendar(Adafruit_GFX &gfx, int x, int y, int w, int h) {
     } else {
       gfx.setTextColor(GxEPD_BLACK);
     }
-    gfx.setCursor(cx + 14, cy + 34);
+    gfx.setCursor(cx + 14, cy + cellH / 2 + 5);
     gfx.printf("%d", d);
     gfx.setTextColor(GxEPD_BLACK);
   }
@@ -633,72 +665,90 @@ static void fillSlice(Adafruit_GFX &gfx, int cx, int cy, int r, double a0, doubl
 }
 
 static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
+  // Budget for the 364px-tall panel (was badly over: the old code
+  // stacked THIS WEEK + CYCLING + TIME BY SPORT with fixed 30-44px
+  // steps, so the pie centre ended up below the panel bottom and
+  // the pie blob overlapped the footer note). Now each section is
+  // sized to fit: THIS WEEK ~110, CYCLING ~96, TIME BY SPORT the
+  // rest (~140), with the footer note at y+h-12 kept clear.
   gfx.drawRect(x, y, w, h, GxEPD_BLACK);
   int cx = x + 18;
   int cy = y + 14;
 
   gfx.setFont(&FreeSansBold18pt7b);
   gfx.setCursor(cx, cy + 22); gfx.print("THIS WEEK");
-  gfx.drawLine(cx, cy + 32, x + w - 18, cy + 32, GxEPD_BLACK);
-  cy += 44;
+  gfx.drawLine(cx, cy + 30, x + w - 18, cy + 30, GxEPD_BLACK);
+  cy += 38;
 
   gfx.setFont(&FreeSansBold12pt7b);
   auto row2 = [&](const char* label, const String &value) {
-    gfx.setCursor(cx, cy + 18);
+    gfx.setCursor(cx, cy + 16);
     gfx.print(label);
-    // Right-align value.
     int16_t bx, by; uint16_t bw, bh;
     gfx.getTextBounds(value, 0, 0, &bx, &by, &bw, &bh);
-    gfx.setCursor(x + w - 18 - bw, cy + 18);
+    gfx.setCursor(x + w - 18 - bw, cy + 16);
     gfx.print(value);
-    cy += 30;
+    cy += 26;
   };
   row2("Total Distance", fmtMiles(stats.totalDistanceM));
   row2("Total Time", fmtHours(stats.totalMovingSec));
   char elevBuf[24]; snprintf(elevBuf, sizeof(elevBuf), "%d ft", (int)toFeet(stats.totalElevationM));
   row2("Elevation", String(elevBuf));
 
-  cy += 6;
+  cy += 4;
   gfx.drawLine(cx, cy, x + w - 18, cy, GxEPD_BLACK);
-  cy += 10;
+  cy += 8;
   gfx.setFont(&FreeSansBold18pt7b);
   gfx.setCursor(cx, cy + 22); gfx.print("CYCLING");
-  gfx.drawLine(cx, cy + 32, x + w - 18, cy + 32, GxEPD_BLACK);
-  cy += 44;
+  gfx.drawLine(cx, cy + 30, x + w - 18, cy + 30, GxEPD_BLACK);
+  cy += 38;
 
+  // 2x2 grid: each cell is half the panel wide, label on the left,
+  // value right-aligned inside its own cell. The old fixed columns
+  // (label at +0/+196, value at +118/+308) overlapped as soon as a
+  // value was wider than the gap, e.g. "500 W" into "Zone 2 Time".
   gfx.setFont(&FreeSansBold12pt7b);
-  // Two-column cycling rows.
-  gfx.setCursor(cx, cy + 18); gfx.print("Max Power");
-  gfx.setCursor(cx + 118, cy + 18);
-  gfx.print(stats.hasPower || stats.maxWatts > 0 ? String(stats.maxWatts) + " W" : "--");
-  gfx.setCursor(cx + 196, cy + 18); gfx.print("Zone 2 Time");
-  gfx.setCursor(cx + 308, cy + 18);
-  gfx.print(stats.z2Sec > 0 ? fmtHours1dp(stats.z2Sec) : "--");
-  cy += 30;
-  gfx.setCursor(cx, cy + 18); gfx.print("Avg Power");
-  gfx.setCursor(cx + 118, cy + 18);
-  if (stats.rideAvgWattsSec > 0) {
-    gfx.print(String((int)(stats.rideAvgWattsSum / stats.rideAvgWattsSec)) + " W");
-  } else gfx.print("--");
-  gfx.setCursor(cx + 196, cy + 18); gfx.print("Longest Ride");
-  gfx.setCursor(cx + 308, cy + 18);
-  gfx.print(stats.longestRideM > 0 ? fmtMiles(stats.longestRideM) : "--");
-  cy += 30;
+  auto cycleCell = [&](int cellX, int cellW, const char* label, const String &value) {
+    gfx.setCursor(cellX, cy + 16);
+    gfx.print(label);
+    int16_t bx, by; uint16_t bw, bh;
+    gfx.getTextBounds(value, 0, 0, &bx, &by, &bw, &bh);
+    gfx.setCursor(cellX + cellW - bw, cy + 16);
+    gfx.print(value);
+  };
+  int halfW = (w - 36) / 2;
+  cycleCell(cx, halfW, "Max Power",
+            stats.hasPower || stats.maxWatts > 0 ? String(stats.maxWatts) + " W" : "--");
+  cycleCell(cx + halfW, halfW, "Zone 2 Time",
+            stats.z2Sec > 0 ? fmtHours1dp(stats.z2Sec) : "--");
+  cy += 28;
+  cycleCell(cx, halfW, "Avg Power",
+            stats.rideAvgWattsSec > 0
+              ? String((int)(stats.rideAvgWattsSum / stats.rideAvgWattsSec)) + " W" : "--");
+  cycleCell(cx + halfW, halfW, "Longest Ride",
+            stats.longestRideM > 0 ? fmtMiles(stats.longestRideM) : "--");
+  cy += 28;
 
-  cy += 10;
+  cy += 4;
   gfx.drawLine(cx, cy, x + w - 18, cy, GxEPD_BLACK);
-  cy += 10;
+  cy += 8;
   gfx.setFont(&FreeSansBold18pt7b);
   gfx.setCursor(cx, cy + 22); gfx.print("TIME BY SPORT");
-  gfx.setFont(&FreeSans12pt7b);
-  gfx.setCursor(cx + 218, cy + 22); gfx.print("— by moving time");
-  gfx.drawLine(cx, cy + 32, x + w - 18, cy + 32, GxEPD_BLACK);
-  cy += 44;
+  // No "— by moving time" subtitle here: at cx+218 it overlapped
+  // the title. The footer note already says "by moving time".
+  gfx.drawLine(cx, cy + 30, x + w - 18, cy + 30, GxEPD_BLACK);
+  cy += 38;
 
   // Pie chart, by moving time. Slices with 0 are skipped, so a
-  // ride-only week shows a single solid slice.
+  // ride-only week shows a single solid slice. Radius is sized to
+  // the space left above the footer note, not a fixed 58.
   long total = stats.rideSec + stats.runSec + stats.swimSec + stats.otherSec;
-  int px = cx + 62, py = cy + 62, pr = 58;
+  int pieTop = cy;
+  int pieAvail = (y + h - 20) - pieTop;
+  int pr = pieAvail / 2 - 4;
+  if (pr > 48) pr = 48;
+  if (pr < 28) pr = 28;
+  int px = cx + pr + 6, py = pieTop + pr + 4;
   if (total > 0) {
     double a = -M_PI / 2;  // start at top
     struct Slice { long sec; int pattern; };
@@ -716,23 +766,20 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
     gfx.setCursor(px - 28, py + 4); gfx.print("No rides");
   }
 
-  // Legend, right of the pie.
-  int lx = cx + 148, ly = cy + 6;
-  gfx.setFont(&FreeSansBold12pt7b);
+  // Legend, right of the pie: one compact 9pt line per sport, so
+  // even four sports fit in the pie's height. The old two-line
+  // rows (42px each) ran past the panel.
+  int lx = px + pr + 14, ly = pieTop + 6;
+  gfx.setFont(&FreeSans9pt7b);
   auto legendRow = [&](int pattern, const char* name, long sec, double distM) {
-    // Swatch
-    if (pattern == 0) gfx.fillRect(lx, ly, 18, 14, GxEPD_BLACK);
-    else gfx.drawRect(lx, ly, 18, 14, GxEPD_BLACK);
-    if (pattern == 1) gfx.drawLine(lx, ly + 14, lx + 18, ly, GxEPD_BLACK);
-    if (pattern == 2) gfx.fillCircle(lx + 9, ly + 7, 2, GxEPD_BLACK);
-    gfx.setCursor(lx + 26, ly + 13);
+    if (pattern == 0) gfx.fillRect(lx, ly, 14, 10, GxEPD_BLACK);
+    else gfx.drawRect(lx, ly, 14, 10, GxEPD_BLACK);
+    if (pattern == 1) gfx.drawLine(lx, ly + 10, lx + 14, ly, GxEPD_BLACK);
+    if (pattern == 2) gfx.fillCircle(lx + 7, ly + 5, 2, GxEPD_BLACK);
+    gfx.setCursor(lx + 20, ly + 9);
     int pct = total > 0 ? (int)(100.0 * sec / total + 0.5) : 0;
-    gfx.printf("%s", name);
-    gfx.setFont(&FreeSans9pt7b);
-    gfx.setCursor(lx + 26, ly + 28);
-    gfx.printf("%s — %s — %d%%", fmtHours(sec).c_str(), fmtMiles(distM).c_str(), pct);
-    gfx.setFont(&FreeSansBold12pt7b);
-    ly += 42;
+    gfx.printf("%s %s, %s, %d%%", name, fmtHours(sec).c_str(), fmtMiles(distM).c_str(), pct);
+    ly += 20;
   };
   if (stats.rideSec > 0) legendRow(0, "Cycling", stats.rideSec, stats.rideDistM);
   if (stats.runSec > 0) legendRow(1, "Running", stats.runSec, stats.runDistM);
@@ -740,26 +787,26 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
   if (stats.otherSec > 0) legendRow(3, "Other", stats.otherSec, 0);
   if (total == 0) {
     gfx.setFont(&FreeSans9pt7b);
-    gfx.setCursor(lx, ly + 13);
-    gfx.print("No activities yet");
-    gfx.setCursor(lx, ly + 28);
-    gfx.print("this week.");
+    gfx.setCursor(lx, ly + 9);
+    gfx.print("No activities yet this week.");
   }
   gfx.setFont(&FreeSans9pt7b);
   gfx.setCursor(cx, y + h - 12);
-  gfx.print("Data: moving time • All values for week");
+  gfx.print("Data: moving time - All values for week");
 }
 
 static void drawError(Adafruit_GFX &gfx, const String &msg) {
+  // In the right-hand panel, not over the calendar: the old
+  // position (x=32, y=220-320) sat inside the calendar box.
   gfx.setFont(&FreeSansBold18pt7b);
-  gfx.setCursor(32, 220);
+  gfx.setCursor(408, 180);
   gfx.print("Update failed");
   gfx.setFont(&FreeSans12pt7b);
-  gfx.setCursor(32, 260);
+  gfx.setCursor(408, 214);
   gfx.print(msg);
-  gfx.setCursor(32, 290);
+  gfx.setCursor(408, 244);
   gfx.print("Will retry in 1 hour. Last image kept");
-  gfx.setCursor(32, 320);
+  gfx.setCursor(408, 274);
   gfx.print("until the next successful refresh.");
 }
 
@@ -898,9 +945,7 @@ static void handleBmp() {
 }
 
 static void handleRefresh() {
-  bool ok = updateData();
-  previewOk = ok;
-  renderAll(ok);
+  refreshRequested = true;
   webServer.sendHeader("Location", "/");
   webServer.send(303, "text/plain", "");
 }
@@ -1234,6 +1279,14 @@ void loop() {
     if (rebootPending && millis() >= rebootAt) {
       delay(100);
       ESP.restart();
+    }
+    if (refreshRequested && !setupMode) {
+      refreshRequested = false;
+      Serial.println("Manual refresh requested — fetching Garmin");
+      bool ok = updateData();
+      previewOk = ok;
+      renderAll(ok);
+      lastAutoRefreshEpoch = latestScheduledRefresh(time(nullptr));
     }
     // Preview mode stays awake, so re-fetch at the scheduled times
     // instead of only on manual /refresh. Checked every 30 s: if
