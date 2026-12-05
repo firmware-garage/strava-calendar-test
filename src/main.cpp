@@ -1071,12 +1071,18 @@ static void startWebPreview() {
     Serial.println(")");
   } else {
     // Normal preview: station mode only, no access point.
-    // The server binds to all interfaces, so once connectWiFi()
-    // joins the home Wi-Fi it serves on the station IP and on
-    // the mDNS name (started in connectWiFi()).
-    Serial.println("Web preview: station mode only (no AP) — "
-                   "reachable at http://<mdns-name>.local/ or the DHCP IP, "
-                   "printed once Wi-Fi connects.");
+    // Must be called AFTER connectWiFi(), not before it:
+    // webServer.begin() with no Wi-Fi driver initialized yet
+    // crashes the S3 with "assert failed: xQueueSemaphoreTake"
+    // and a boot loop. In the old AP+STA code the softAP call
+    // had initialized the driver before begin(), which hid this.
+    // connectWiFi() sets WIFI_STA, joins, and starts mDNS, so
+    // by the time this runs the mDNS name is known.
+    Serial.print("Web preview: station mode only (no AP) — reachable at ");
+    Serial.print(previewBaseUrl());
+    Serial.print("/ and http://");
+    Serial.print(WiFi.localIP());
+    Serial.println("/");
   }
   webServer.on("/", HTTP_GET, handleRoot);
   webServer.on("/display.bmp", HTTP_GET, handleBmp);
@@ -1168,7 +1174,13 @@ void setup() {
   // so in preview mode the panel is skipped unless explicitly wanted.
   epaperEnabled = !previewEnabled || WEB_PREVIEW_DRAW_EPAPER != 0;
 
-  if (previewEnabled) startWebPreview();
+  // In setup mode the AP must come up first, so the setup page
+  // can be served. In normal mode the web server must NOT start
+  // here: webServer.begin() before Wi-Fi is initialized crashes
+  // with "assert failed: xQueueSemaphoreTake" and a boot loop
+  // (Dec 4, 2026, first STA-only test). It is started below,
+  // after updateData() -> connectWiFi(), instead.
+  if (previewEnabled && setupMode) startWebPreview();
 
   if (epaperEnabled) {
     SPI.begin(EPD_SCK_PIN, -1, EPD_MOSI_PIN, EPD_CS_PIN);
@@ -1197,6 +1209,12 @@ void setup() {
 
   Serial.println("Display updated");
   if (previewEnabled) {
+    // Now Wi-Fi is initialized (connectWiFi ran inside
+    // updateData), so starting the web server here is safe.
+    // If Wi-Fi failed, connectWiFi still set WIFI_STA mode, so
+    // begin() does not crash — the server just has no station
+    // IP to serve on until Wi-Fi comes up.
+    startWebPreview();
     Serial.print("Web preview running at ");
     Serial.print(previewBaseUrl());
     Serial.print("/ and http://");
