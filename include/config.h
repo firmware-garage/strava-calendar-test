@@ -1,8 +1,9 @@
 #pragma once
 // garmin-epd — shared config (no secrets in this file).
-// Settings (Wi-Fi, Garmin key, timezone, second refresh hour) live
-// in Preferences (NVS) and are entered on the web setup page at
-// http://192.168.4.1/setup. There is no secrets.h file any more.
+// Settings (Wi-Fi, Worker URL + relay token, timezone, second
+// refresh hour) live in Preferences (NVS) and are entered on the web
+// setup page at http://192.168.4.1/setup. There is no secrets.h
+// file any more. The Garmin key lives only as a Worker secret.
 
 // ---------- Display ----------
 // 7.5" 800x480 B/W. GDEY075T7 driver covers both the Good Display
@@ -73,18 +74,20 @@
 #define METERS_PER_MILE 1609.344
 #define METERS_PER_FOOT 0.3048
 
-// ---------- Garmin ----------
+// ---------- Garmin (via Cloudflare Worker relay) ----------
 // The device fetches only this week's activities (Sunday local date
-// through today, via startDate/endDate). Garmin Personal API: 2 calls
-// per wake (token + activity search), no per-ride calls — Zone 2 time
-// comes from powerTimeInZone_2 in the search summary itself.
+// through today, via startDate/endDate) from the Worker in worker/,
+// which does the Garmin Personal API calls (token + activity search)
+// with TLS 1.3. The ESP32 cannot call Garmin directly: Garmin
+// requires TLS 1.3 and this device's Arduino mbedTLS build only
+// speaks TLS 1.2 (proven Dec 4, 2026). No per-ride calls — Zone 2
+// time comes from powerTimeInZone_2 in the search summary itself.
 // The business Garmin Connect Developer Program is NOT used here; it
-// is enterprise-only. This build uses the free Personal API for one
-// person's own data (personal API key, entered on the setup page —
-// there is no secrets.h file any more).
+// is enterprise-only. The Worker uses the free Personal API for one
+// person's own data; the key is a Worker secret, never on the device.
+// The Worker URL + relay token are entered on the setup page and
+// stored in Preferences — there is no secrets.h file any more.
 #define GARMIN_ACTIVITIES_PER_PAGE 50
-#define GARMIN_API_BASE "https://personal.connectapi.garmin.com"
-#define GARMIN_TOKEN_URL "https://personal.connectapi.garmin.com/personalapitoken-service/personal-api/personal-api-key/token"
 
 // ---------- Web preview (no e-paper needed) ----------
 // With WEB_PREVIEW_ENABLED set to 1, the ESP32 serves the exact

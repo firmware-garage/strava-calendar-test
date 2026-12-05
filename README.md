@@ -71,7 +71,7 @@ There is no battery-percentage readout in this build, by design: a buck holds 3.
 
 1. Install [VS Code](https://code.visualstudio.com/) and the **PlatformIO IDE** extension.
 2. Clone / download this repo and open the folder in VS Code.
-3. There is no secrets file to fill in any more — Wi-Fi, the Garmin key, timezone and refresh hour are entered on the device's web setup page after flashing (see "First-time setup" below). Do not create a `secrets.h`: the firmware does not read one.
+3. There is no secrets file to fill in any more — Wi-Fi, the Worker URL + relay token, timezone and refresh hour are entered on the device's web setup page after flashing (see "First-time setup" below). Do not create a `secrets.h`: the firmware does not read one. The Garmin key is a Cloudflare Worker secret (see "Garmin setup").
 4. Plug the FireBeetle in over USB-C.
 5. In VS Code: **PlatformIO: Upload** (or `pio run -t upload` in the terminal).
 6. Open the serial monitor at 115200. On first boot the board has no settings yet, so it comes up in setup mode (see below) instead of fetching. Once set up, on success the display draws, then the board deep sleeps until the next scheduled refresh (midnight or the second refresh hour). On failure it draws an error box and retries in 1 hour.
@@ -80,11 +80,13 @@ If the upload fails while the board is asleep, hold **BOOT**, tap **RST**, relea
 
 ## First-time setup — web setup page
 
-No Wi-Fi password, Garmin key, or other setting is hard-coded into
-the firmware. Settings are stored in Preferences (NVS) on the device
-and entered on a web page served by the ESP32 itself — the same
-pattern as the Portal e-ink calendar (plug in USB, the access point
-comes up, open the page).
+No Wi-Fi password, Worker URL, relay token, or other setting is
+hard-coded into the firmware. Settings are stored in Preferences
+(NVS) on the device and entered on a web page served by the ESP32
+itself — the same pattern as the Portal e-ink calendar (plug in USB,
+the access point comes up, open the page). The Garmin key itself is
+not entered here at all — it lives only as a secret on the
+Cloudflare Worker (see "Garmin setup" below).
 
 **First boot (no settings stored yet):**
 1. Flash the firmware and power the board over USB.
@@ -99,14 +101,15 @@ comes up, open the page).
 |---|---|---|
 | Wi-Fi SSID | Your home Wi-Fi network name | — (required) |
 | Wi-Fi password | Your home Wi-Fi password | — (required; stored, never shown back) |
-| Garmin Personal API key | From Garmin Connect Web > Settings > Personal API Key, 1 year expiry, shown only once | — (required; stored, never shown back) |
+| Cloudflare Worker URL | Full /activities URL from the deployed Worker, e.g. `https://garmin-epd-relay.<your-subdomain>.workers.dev/activities` | — (required) |
+| Relay token | The same RELAY_TOKEN secret set on the Worker | — (required; stored, never shown back) |
 | Timezone | POSIX TZ string, e.g. `CST6CDT,M3.2.0,M11.1.0` for America/Chicago | America/Chicago |
 | Second refresh hour (0–23) | Evening refresh hour; see "Refresh schedule" below | 16 (4 PM) |
 
-The Wi-Fi password and Garmin key fields are always blank in the
+The Wi-Fi password and relay token fields are always blank in the
 form — blank means "keep the saved value" — and neither is ever
 printed to Serial or shown on the preview page. Only the SSID,
-timezone and refresh hour are prefilled.
+Worker URL, timezone and refresh hour are prefilled.
 
 **Changing settings later:** after setup the device is in station
 mode only — there is no access point. Stay on your home Wi-Fi and
@@ -139,10 +142,10 @@ on manual Refresh. Setting the second hour to 0 means midnight only
 
 **More than one device on the same home Wi-Fi:** on the home
 network each device is a normal DHCP client (no fixed IP), each
-keeps its own Preferences, and the Garmin token exchange is
-stateless per request (a fresh 24-hour token per refresh, no
-refresh token to race over), so two devices pulling the same
-Garmin account just make duplicate reads. Each device also gets
+keeps its own Preferences, and the Worker relay is stateless per
+request (a fresh 24-hour Garmin token per Worker call, no refresh
+token to race over), so two devices pulling the same Garmin
+account just make duplicate reads. Each device also gets
 its own mDNS name (`garmin-epd-` + chip ID, see below), so they
 do not collide on the network. The only shared identifier is the
 setup-mode access point: every device in setup broadcasts the
@@ -165,7 +168,7 @@ How it works: all the drawing code in `src/main.cpp` now takes an `Adafruit_GFX 
 Notes:
 - Preview mode stays awake to serve the page, so it does **not** deep sleep. Use USB power, not the 3× AA pack, while previewing.
 - With no panel attached, the e-paper is skipped in preview mode (`WEB_PREVIEW_DRAW_EPAPER` is 0 by default) — e-paper init can stall on the BUSY pin with nothing connected. Once the panel is wired, set it to 1 if you want both the panel and the web page, or set `WEB_PREVIEW_ENABLED` to 0 for normal battery-powered daily operation.
-- The ESP32 is in station mode only in preview (no access point after setup). The access point at 192.168.4.1, SSID `garmin-epd`, exists only in setup mode, when no credentials are stored yet. AP+STA mode was removed because it was suspected of interfering with the outbound TLS connection to Garmin (token exchange HTTP -1, while the same key worked from a PC on the same network). The mDNS name is unique per device (`garmin-epd-` + chip ID), so multiple devices on the same home Wi-Fi do not collide.
+- The ESP32 is in station mode only in preview (no access point after setup). The access point at 192.168.4.1, SSID `garmin-epd`, exists only in setup mode, when no credentials are stored yet. AP+STA mode was removed in favour of station-only. It was once suspected of causing the Garmin HTTP -1; that turned out to be TLS 1.3, not AP+STA (see "Garmin setup"). The mDNS name is unique per device (`garmin-epd-` + chip ID), so multiple devices on the same home Wi-Fi do not collide.
 
 ## ESP32-S3 Supermini build
 
@@ -205,8 +208,15 @@ data, no application or approval step. It does **not** use the business
 Garmin Connect Developer Program, which is enterprise-only and does not
 support personal use.
 
-The ESP32 cannot do a browser login, so you create a personal API key
-once on your computer and give it to the device:
+**The ESP32 does not call Garmin directly.** Its Arduino mbedTLS build
+only speaks TLS 1.2, and `personal.connectapi.garmin.com` requires
+TLS 1.3 — proven Dec 4, 2026: TLS 1.2 fails with a protocol_version
+fatal alert, TLS 1.3 succeeds, on the same PC/network, while Python
+(OpenSSL) succeeds and Windows curl (schannel) and the ESP32
+(mbedTLS) both fail. A Cloudflare Worker in `worker/` does the
+TLS 1.3 part: it exchanges the key for a 24-hour token and fetches
+the activity search, then hands the ESP32 the same JSON over HTTPS
+to Cloudflare's edge, which the ESP32 can reach over TLS 1.2.
 
 1. Sign in to Garmin Connect on the web (connect.garmin.com).
 2. Open the Personal API Key page (Garmin Connect Web > Settings >
@@ -217,12 +227,16 @@ once on your computer and give it to the device:
    password. If you lose it, delete it on Garmin Connect Web and
    generate a new one. Garmin emails you about a week before it
    expires.
-5. Enter the key on the device's setup page (see "First-time setup"
-   above) — no file to edit, no re-upload needed just to change the key.
-6. Save — the device reboots and fetches. On every wake after that
-   the device exchanges the key for a fresh 24-hour access token (the
-   token endpoint returns the token as plain text, not JSON; there are
-   no refresh tokens).
+5. Deploy the Worker (see `worker/README.md`): `npx wrangler deploy`,
+   then set its two secrets — `GARMIN_API_KEY` (this key) and
+   `RELAY_TOKEN` (any random string) — with `wrangler secret put`.
+6. Enter the Worker URL and relay token on the device's setup page
+   (see "First-time setup" above) — no file to edit, no re-upload
+   needed just to change them.
+7. Save — the device reboots and fetches through the Worker. On every
+   wake after that the Worker exchanges the key for a fresh 24-hour
+   access token (the token endpoint returns the token as plain text,
+   not JSON; there are no refresh tokens).
 
 ### Key expiry — no permanent key exists
 
@@ -230,23 +244,20 @@ A Personal API key lasts at most **1 year** (30 / 90 / 180 days /
 1 year, chosen at creation). It is shown only once and cannot be
 auto-renewed — creating a new one is a manual, logged-in Garmin
 Connect Web flow. Only the annual key rotation is manual: the
-24-hour access token **is** auto-renewed by the firmware on each
-refresh.
+24-hour access token **is** auto-renewed by the Worker on each call.
 
 - **Reminder:** Garmin emails you about a week before the key
   expires. Note the creation date when you make the key — the expiry
   is 1 year from then.
-- **When it expires:** the next refresh fails with HTTP 401/403 and
-  the display and preview page show a distinct error — **"Garmin key
-  expired or invalid"** — instead of a generic auth failure, and the
-  serial log says the key expired or invalid. The display keeps the
-  last good image and retries in 1 hour, as with any failed refresh.
-- **Replacing it:** create a new key on Garmin Connect Web, open
-  the setup page at http://&lt;mdns-name&gt;.local/setup (on your
-  home Wi-Fi, station mode only — 192.168.4.1 is only the
-  setup-mode access point), paste the new key into the Garmin key
-  field (blank means keep the saved key, so a new value overwrites
-  it), and save. No reflash, no file to edit.
+- **When it expires:** the next refresh fails and the display and
+  preview page show a distinct error — **"Garmin key expired or
+  invalid"** — instead of a generic auth failure, and the serial log
+  says the key expired or invalid. The display keeps the last good
+  image and retries in 1 hour, as with any failed refresh.
+- **Replacing it:** create a new key on Garmin Connect Web, then on
+  your computer run `npx wrangler secret put GARMIN_API_KEY` from
+  the `worker/` folder and `npx wrangler deploy`. No ESP32 change,
+  no setup-page change, no reflash.
 
 Optional check first, on your computer:
 ```bash
@@ -256,16 +267,19 @@ python3 scripts/get_garmin_token.py
 Paste the key when prompted. It prints this week's activities as the
 ESP32 will see them — date, type, distance, moving time, elevation,
 avg/max power, Zone 2 seconds — so you can confirm the numbers before
-flashing.
+flashing. You can also test the deployed Worker directly:
+```bash
+curl -H "X-Relay-Token: <your-relay-token>" "https://garmin-epd-relay.<your-subdomain>.workers.dev/activities?startDate=2026-11-29&endDate=2026-12-04"
+```
 
 ### How the numbers are computed
 
 - **Week:** Sunday (local date) through today. Computed on-device from NTP time.
-- **Total distance / time / elevation:** summed from `GET /activitylist-service/activities/search/activities?startDate=<Sunday>&endDate=<today>` on `https://personal.connectapi.garmin.com` — one page of `SummarizedActivityDTO` records, with `distance` (metres), `movingDuration` (seconds), `elevationGain` (metres).
+- **Total distance / time / elevation:** summed from `GET /activities?startDate=<Sunday>&endDate=<today>` on the Worker, which fetches `/activitylist-service/activities/search/activities` from `https://personal.connectapi.garmin.com` — one page of `SummarizedActivityDTO` records, with `distance` (metres), `movingDuration` (seconds), `elevationGain` (metres).
 - **Max power:** the highest `maxPower` across this week's rides. **Avg power:** `avgPower` weighted by each ride's `movingDuration`.
 - **Zone 2 time:** summed from each ride's `powerTimeInZone_2` field in the same search summary — seconds in power zone 2, using Garmin's power zones. No extra per-ride calls and no FIT parsing, unlike the old Strava version (which needed a zones call per ride). Requires a power meter; if a ride has no power data the fields are null and the display shows `--`.
 - **Pie chart:** by `movingDuration` per sport, not distance. That is why a 1-hour swim still shows up next to a 6-hour ride. Sport mapping from `activityType.typeKey`: cycling / road_biking / mountain_biking / indoor_cycling / virtual_ride → Cycling, running / trail_running / treadmill_running / track_running / indoor_running → Running, swimming / lap_swimming / open_water_swimming → Swimming, everything else → Other.
-- **Calls:** 2 per wake (token + activity search). Garmin publishes no rate limit for the Personal API; 2 calls a day is far inside any reasonable limit.
+- **Calls:** 2 per wake (token + activity search, both done by the Worker). Garmin publishes no rate limit for the Personal API; 2 calls a day is far inside any reasonable limit. The ESP32 makes 1 call per wake, to the Worker.
 
 ## Changing things
 
@@ -281,9 +295,9 @@ flashing.
 |---|---|
 | Display stays blank / white | Wiring, or DESPI-C02 RESE switch not on 0.47. Check BUSY is wired — the driver waits on it. |
 | “WiFi failed” on serial | SSID / password saved on the setup page (Preferences), or 5 GHz-only network (ESP32 is 2.4 GHz only). |
-| “Garmin key expired or invalid” | The Personal API key is bad, deleted, or has expired (max 1 year, see "Key expiry" above). The serial log prints the HTTP code (401/403) and Garmin's error body. Create a new key on Garmin Connect Web and paste it into the Garmin key field on the setup page — no reflash. |
-| “Garmin auth failed” | The token exchange failed for another reason (not 401/403). The serial log prints the HTTP code and Garmin's error body. A 400 on the token call usually means the `Authorization: ApiKey ...` header is malformed. |
-| “Garmin activities failed” | The token worked but the search did not. The serial log prints the HTTP code and Garmin's error body — a 400 here usually means a bad query parameter (the code only sends `startDate`, `endDate`, `start`, `limit`). A 401/403 here shows the distinct "Garmin key expired or invalid" error instead. Test the same query with `scripts/get_garmin_token.py` on your computer. |
+| “Garmin key expired or invalid” | The Personal API key is bad, deleted, or has expired (max 1 year, see "Key expiry" above). Create a new key on Garmin Connect Web, then `npx wrangler secret put GARMIN_API_KEY` from `worker/` and `npx wrangler deploy`. No ESP32 change. |
+| “Relay token rejected - check Setup” | The relay token on the setup page does not match the Worker's RELAY_TOKEN secret. Check it in Setup, or reset it with `npx wrangler secret put RELAY_TOKEN` and deploy. |
+| “Garmin relay failed” | The Worker call failed for another reason (not 401). Check the serial log for the HTTP code, and test the Worker directly with curl (see "Garmin setup"). A 502 from the Worker means Garmin's side failed. |
 | “Garmin parse failed” | Garmin returned something the ESP32 could not parse (or nothing at all). Check the serial log for the HTTP code first. |
 | Totals look low / empty week | The search only returns activities that started between Sunday and today (local dates). Activities recorded on a device that has not synced to Garmin Connect yet are not in the API at all. |
 | Z2 shows `--` | No power meter on those rides, or no power zones set in Garmin Connect. Zone 2 here is Garmin's power zones, not Strava's, so the numbers can differ slightly from what Strava used to show. |
@@ -298,6 +312,8 @@ src/main.cpp              All firmware: Wi-Fi, NTP, Garmin, calendar, pie chart,
 include/config.h          Pins, timezone, refresh hour, Garmin limits, web preview (no secrets)
 include/secrets.h.example Note only: secrets.h is gone — settings live in Preferences, entered on the setup page
 scripts/get_garmin_token.py  Garmin Personal API key check + week preview
+scripts/test_garmin_tls.py  TLS 1.2 vs 1.3 test against personal.connectapi.garmin.com
+worker/                   Cloudflare Worker relay (src/index.js, wrangler.toml, README.md)
 docs/sample-layout.webp   Target layout, sample week
 docs/wiring.md            Wiring + low-power notes
 ```

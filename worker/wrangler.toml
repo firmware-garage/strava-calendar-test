@@ -1,0 +1,8 @@
+name = "garmin-epd-relay"
+main = "src/index.js"
+compatibility_date = "2026-12-04"
+
+# No secrets in this file. Set them after first deploy:
+#   npx wrangler secret put GARMIN_API_KEY
+#   npx wrangler secret put RELAY_TOKEN
+# Then redeploy (secrets take effect on the next deploy / request).

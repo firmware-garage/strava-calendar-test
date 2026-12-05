@@ -17,18 +17,27 @@
  *   Right mid  : CYCLING — max power, Zone 2 time, avg power, longest ride
  *   Right bot  : TIME BY SPORT pie chart, by moving time (not distance)
  *
- * Garmin flow (per wake) — Garmin Connect Personal API (free, for
- * individuals; NOT the business Garmin Connect Developer Program,
- * which is enterprise-only):
- *   1. POST the stored personal API key to the Personal API token
- *      endpoint -> 24-hour access token (plain text, not JSON).
- *      No refresh tokens: a fresh token is fetched on every wake.
- *   2. GET /activitylist-service/activities/search/activities
- *      ?startDate=<Sunday, YYYY-MM-DD>&endDate=<today, YYYY-MM-DD>
- *      The search returns one page of SummarizedActivityDTO records.
- *      Zone 2 time comes straight from each ride's
- *      powerTimeInZone_2 field in that same summary — no extra
- *      per-ride calls, unlike the old Strava version.
+ * Garmin flow (per wake) — via a Cloudflare Worker relay, NOT
+ * directly to Garmin. The ESP32's Arduino mbedTLS build only
+ * speaks TLS 1.2, and personal.connectapi.garmin.com requires
+ * TLS 1.3 (proven Dec 4, 2026: TLS 1.2 fails with a
+ * protocol_version fatal alert, TLS 1.3 succeeds, on the same
+ * PC/network — and the ESP32, Windows schannel and mbedTLS all
+ * fail while Python/OpenSSL succeeds). Direct ESP32 -> Garmin
+ * therefore cannot work at all, and no amount of retrying the
+ * token exchange will fix it. The Worker (see worker/) does the
+ * TLS 1.3 part — it exchanges the Garmin Personal API key for a
+ * 24-hour token and fetches the activity search — and hands the
+ * ESP32 the same JSON over HTTPS to Cloudflare's edge, which the
+ * ESP32 can reach over TLS 1.2. The Garmin key lives only as a
+ * Worker secret, never on the ESP32; the ESP32 authenticates to
+ * the Worker with a relay token (X-Relay-Token header).
+ *   GET <worker-url>/activities
+ *     ?startDate=<Sunday, YYYY-MM-DD>&endDate=<today, YYYY-MM-DD>
+ *   The Worker returns one page of SummarizedActivityDTO records.
+ *   Zone 2 time comes straight from each ride's powerTimeInZone_2
+ *   field in that same summary — no extra per-ride calls, unlike
+ *   the old Strava version.
  *
  * Web preview (no e-paper needed):
  *   With WEB_PREVIEW_ENABLED in include/config.h (default on), the ESP32
@@ -48,12 +57,12 @@
  *   device starts an open Wi-Fi access point "garmin-epd" at
  *   192.168.4.1 and serves the setup page there, because it cannot
  *   join your home Wi-Fi until you give it the SSID/password.
- *   STA-only after setup is deliberate: AP+STA mode (AP at
- *   192.168.4.1 alongside the station) was suspected of interfering
- *   with the outbound TLS connection to Garmin (HTTP -1 on the token
- *   exchange, while the same key worked from a PC on the same
- *   network). Station mode uses only your home router for DNS and
- *   gateway, like any other client on the network.
+ *   STA-only after setup is deliberate: station mode uses only
+ *   your home router for DNS and gateway, like any other client
+ *   on the network. (AP+STA was once suspected of causing the
+ *   Garmin HTTP -1; that turned out to be TLS 1.3, not AP+STA —
+ *   see the Garmin flow above. STA-only is kept anyway, it is
+ *   simpler and the mDNS name is unique per device.)
  *
  * Everything runs in setup(). loop() is empty in normal mode — the chip
  * deep sleeps. In preview mode loop() serves the web server.
@@ -83,9 +92,11 @@
 #include "config.h"
 #include <Preferences.h>
 // NOTE: there is no include/secrets.h in this project any more.
-// Wi-Fi, the Garmin key, timezone and refresh hour are stored in
-// Preferences (NVS) and entered on the web setup page — see
-// "settings" below and README.md "First-time setup".
+// Wi-Fi, the Worker URL + relay token, timezone and refresh hour
+// are stored in Preferences (NVS) and entered on the web setup
+// page — see "settings" below and README.md "First-time setup".
+// The Garmin Personal API key itself is NOT on the device: it
+// lives only as a secret on the Cloudflare Worker (see worker/).
 
 // ---------------------------------------------------------------- display
 // GDEY075T7 driver covers the Good Display GDEY075T7 and the Waveshare
@@ -135,28 +146,35 @@ static WeekStats stats;
 static String lastError = "";
 
 // Distinct error shown when the Garmin key is expired or invalid
-// (HTTP 401/403 on the token or activities call). Kept short so it
-// fits drawError's single 12pt line; the preview page adds the
-// "enter a new key in Setup" pointer. The 24-hour access token is
-// auto-renewed on every refresh — only the key itself (max 1 year)
-// needs manual replacement, on the setup page.
+// (the Worker returns 401 when Garmin rejects the key). Kept short
+// so it fits drawError's single 12pt line; the preview page adds
+// the pointer. The key lives on the Worker, not the device —
+// replacing it is `wrangler secret put GARMIN_API_KEY` + deploy,
+// no ESP32 change. The 24-hour access token is auto-renewed on
+// every Worker call — only the key itself (max 1 year) needs
+// manual replacement.
 static const char* KEY_EXPIRED_MSG = "Garmin key expired or invalid";
+// Distinct error shown when the Worker rejects the relay token
+// (HTTP 401 from the Worker for a bad/missing X-Relay-Token).
+static const char* RELAY_TOKEN_MSG = "Relay token rejected - check Setup";
 static struct tm nowLocal;
 
 // ---------------------------------------------------------------- settings
-// Wi-Fi, Garmin key, timezone and the second refresh hour are NOT
-// hard-coded and NOT in a secrets.h file. They live in Preferences
-// (NVS, namespace "garmin-epd") and are entered on the web setup page
-// at http://192.168.4.1/setup — the same pattern as the Portal e-ink
-// calendar (plug in USB, the AP comes up, open the page). The Wi-Fi
-// password and Garmin key are never printed to Serial and never
-// echoed back in the setup form.
+// Wi-Fi, Worker URL + relay token, timezone and the second refresh
+// hour are NOT hard-coded and NOT in a secrets.h file. They live in
+// Preferences (NVS, namespace "garmin-epd") and are entered on the
+// web setup page at http://192.168.4.1/setup — the same pattern as
+// the Portal e-ink calendar (plug in USB, the AP comes up, open the
+// page). The Wi-Fi password and relay token are never printed to
+// Serial and never echoed back in the setup form. The Garmin key is
+// not stored here at all — it is a Worker secret (see worker/).
 // Refresh schedule (see sleepUntilNextRefresh): twice a day —
 // midnight, plus a second refresh at g_secondRefreshHour (default
 // 16:00, set on the setup page). Midnight is fixed, not a setting.
 static String g_wifiSsid = "";
 static String g_wifiPass = "";
-static String g_garminKey = "";
+static String g_workerUrl = "";
+static String g_relayToken = "";
 static String g_tzStr = DEFAULT_TIMEZONE_STR;
 static int g_secondRefreshHour = DEFAULT_SECOND_REFRESH_HOUR;
 static bool setupMode = false;  // true when no credentials are stored
@@ -183,7 +201,11 @@ static void loadSettings() {
   if (!prefs.begin("garmin-epd", true)) return;  // read-only
   g_wifiSsid = prefs.getString("wifi_ssid", "");
   g_wifiPass = prefs.getString("wifi_pass", "");
-  g_garminKey = prefs.getString("garmin_key", "");
+  g_workerUrl = prefs.getString("worker_url", "");
+  g_relayToken = prefs.getString("relay_token", "");
+  // Old firmware stored a Garmin key here; it is no longer used —
+  // the key lives on the Worker now. The stored value is ignored
+  // (and cleared on the next save from the setup page).
   g_tzStr = prefs.getString("tz", DEFAULT_TIMEZONE_STR);
   g_secondRefreshHour = prefs.getUChar("refresh2_hr", DEFAULT_SECOND_REFRESH_HOUR);
   prefs.end();
@@ -191,7 +213,8 @@ static void loadSettings() {
 }
 
 static bool hasCredentials() {
-  return g_wifiSsid.length() > 0 && g_garminKey.length() > 0;
+  return g_wifiSsid.length() > 0 && g_workerUrl.length() > 0 &&
+         g_relayToken.length() > 0;
 }
 
 // Escape text for a value="..." attribute in the setup form.
@@ -314,172 +337,16 @@ static time_t sundayEpoch() {
 static time_t saturdayEpoch() { return sundayEpoch() + 6 * 86400; }
 
 // ---------------------------------------------------------------- Garmin
-// Garmin Connect Personal API (free, for individuals — NOT the business
-// Garmin Connect Developer Program, which is enterprise-only).
-// Auth: a personal API key created on Garmin Connect Web, exchanged for
-// a 24-hour access token. The token endpoint returns the token as
-// plain text, NOT JSON, and there are no refresh tokens: a fresh token
-// is fetched on every wake. See README.md "Garmin setup".
-static String httpGet(const String &url, const String &bearer, int &outCode) {
-  WiFiClientSecure client;
-  client.setInsecure();  // Simplicity for a personal display. See README
-                         // if you want to pin Garmin's cert instead.
-  client.setTimeout(HTTP_TIMEOUT_MS / 1000);
-  HTTPClient http;
-  http.setTimeout(HTTP_TIMEOUT_MS);
-  http.begin(client, url);
-  http.addHeader("Authorization", "Bearer " + bearer);
-  http.addHeader("Accept", "application/json");
-  unsigned long t0 = millis();
-  outCode = http.GET();
-  Serial.printf("Garmin GET: HTTP %d in %lu ms, error: %s\n",
-                outCode, millis() - t0, http.errorToString(outCode).c_str());
-  // Always read the body, not only on 200: Garmin's error body is
-  // what tells a 401 (bad/expired key) apart from a 403 or a 400
-  // (bad query parameter). Without it a failed call gives no reason.
-  String payload = http.getString();
-  http.end();
-  return payload;
-}
-
-// Diagnostic probe: a plain HTTPS GET to the Garmin API base
-// URL, before the token POST. The base URL has no page, so a
-// working connection returns 404 — that still proves DNS + TLS
-// to this host work. If this also returns -1, the problem is
-// DNS/TLS to the host in general, not the token POST itself.
-// Added Dec 4, 2026, while the token exchange returned HTTP -1
-// on the ESP32 (STA-only, Pi-hole and timeout already ruled out)
-// while the same key worked from a PC on the same network.
-static void probeGarminHost() {
-  Serial.print("Garmin probe: DNS server is ");
-  Serial.println(WiFi.dnsIP());
-  IPAddress garminIP;
-  int dnsRes = WiFi.hostByName("personal.connectapi.garmin.com", garminIP);
-  Serial.printf("Garmin probe: hostByName = %d, IP = %s\n",
-                dnsRes, garminIP.toString().c_str());
-  Serial.printf("Garmin probe: free heap %u, max alloc %u\n",
-                ESP.getFreeHeap(), ESP.getMaxAllocHeap());
-  WiFiClientSecure client;
-  client.setInsecure();
-  client.setTimeout(HTTP_TIMEOUT_MS / 1000);
-  HTTPClient http;
-  http.setTimeout(HTTP_TIMEOUT_MS);
-  unsigned long t0 = millis();
-  http.begin(client, String(GARMIN_API_BASE) + "/");
-  int code = http.GET();
-  unsigned long elapsed = millis() - t0;
-  Serial.printf("Garmin probe: GET / -> HTTP %d in %lu ms, error: %s\n",
-                code, elapsed, http.errorToString(code).c_str());
-  http.end();
-  // TCP vs TLS split: plain TCP (no TLS) to the same Garmin IP.
-  // If this connects, TCP is fine and the TLS handshake is the
-  // failure. If this is also refused, TCP 443 out of this ESP32
-  // is blocked somewhere before Garmin.
-  {
-    WiFiClient plain;
-    plain.setTimeout(HTTP_TIMEOUT_MS / 1000);
-    unsigned long t1 = millis();
-    bool ok = plain.connect(garminIP, 443);
-    Serial.printf("Garmin probe: plain TCP to %s:443 connected=%d in %lu ms\n",
-                  garminIP.toString().c_str(), ok ? 1 : 0, millis() - t1);
-    if (ok) plain.stop();
-  }
-  // Garmin vs everything else: HTTPS GET to a known-good host.
-  // If this works, outbound HTTPS from the ESP32 works in
-  // general and the failure is Garmin / Cloudflare specific.
-  // If this also fails, outbound TCP 443 from this ESP32 is
-  // blocked generally (router, firewall, or ESP network stack).
-  {
-    WiFiClientSecure client2;
-    client2.setInsecure();
-    client2.setTimeout(HTTP_TIMEOUT_MS / 1000);
-    HTTPClient http2;
-    http2.setTimeout(HTTP_TIMEOUT_MS);
-    unsigned long t2 = millis();
-    http2.begin(client2, "https://example.com/");
-    int code2 = http2.GET();
-    Serial.printf("Garmin probe: GET https://example.com/ -> HTTP %d in %lu ms, error: %s\n",
-                  code2, millis() - t2, http2.errorToString(code2).c_str());
-    http2.end();
-  }
-  // Cloudflare vs Garmin: HTTPS GET to www.cloudflare.com, also
-  // behind Cloudflare. If this fails like Garmin, the ESP32 TLS
-  // handshake is being rejected by Cloudflare in general. If
-  // this works, the failure is Garmin-specific.
-  {
-    WiFiClientSecure client3;
-    client3.setInsecure();
-    client3.setTimeout(HTTP_TIMEOUT_MS / 1000);
-    HTTPClient http3;
-    http3.setTimeout(HTTP_TIMEOUT_MS);
-    unsigned long t3 = millis();
-    http3.begin(client3, "https://www.cloudflare.com/");
-    int code3 = http3.GET();
-    Serial.printf("Garmin probe: GET https://www.cloudflare.com/ -> HTTP %d in %lu ms, error: %s\n",
-                  code3, millis() - t3, http3.errorToString(code3).c_str());
-    http3.end();
-  }
-  // Direct TLS connect, bypassing HTTPClient: WiFiClientSecure
-  // straight to the Garmin hostname. If this fails, the TLS
-  // handshake itself fails, not something HTTPClient does.
-  // If this connects, HTTPClient is the problem, not TLS.
-  {
-    WiFiClientSecure direct;
-    direct.setInsecure();
-    direct.setTimeout(HTTP_TIMEOUT_MS / 1000);
-    unsigned long t4 = millis();
-    bool ok = direct.connect("personal.connectapi.garmin.com", 443);
-    Serial.printf("Garmin probe: direct TLS connect to personal.connectapi.garmin.com:443 connected=%d in %lu ms\n",
-                  ok ? 1 : 0, millis() - t4);
-    if (ok) direct.stop();
-    char errBuf[128];
-    int err = direct.lastError(errBuf, sizeof(errBuf));
-    Serial.printf("Garmin probe: direct TLS lastError=%d %s\n", err, errBuf);
-  }
-  Serial.printf("Garmin probe: free heap after %u\n", ESP.getFreeHeap());
-}
-
-// Exchange the personal API key for a 24-hour access token.
-// Returns "" on failure. The token endpoint returns the token as
-// plain text (not JSON), possibly with trailing whitespace.
-static String fetchGarminAccessToken() {
-  probeGarminHost();
-  WiFiClientSecure client;
-  client.setInsecure();
-  client.setTimeout(HTTP_TIMEOUT_MS / 1000);
-  HTTPClient http;
-  http.setTimeout(HTTP_TIMEOUT_MS);
-  http.begin(client, GARMIN_TOKEN_URL);
-  http.addHeader("Authorization", "ApiKey " + g_garminKey);
-  http.addHeader("Accept", "text/plain");
-  unsigned long t0 = millis();
-  int code = http.POST(String());
-  unsigned long elapsed = millis() - t0;
-  Serial.printf("Garmin token: HTTP %d in %lu ms, error: %s\n",
-                code, elapsed, http.errorToString(code).c_str());
-  String payload = http.getString();
-  http.end();
-  if (code != HTTP_CODE_OK) {
-    Serial.printf("Garmin token: HTTP %d %s\n", code, payload.c_str());
-    if (code == 401 || code == 403) {
-      // The key itself is bad or has expired (keys last at most 1
-      // year and cannot be auto-renewed). Say so plainly instead of
-      // a generic auth failure, and point at Setup — a new key is
-      // entered on the setup page, no reflash needed.
-      Serial.println("Garmin token: key expired or invalid — enter a new key in Setup");
-      lastError = KEY_EXPIRED_MSG;
-    } else {
-      lastError = "Garmin auth failed";
-    }
-    return "";
-  }
-  payload.trim();
-  if (payload.length() == 0) {
-    Serial.println("Garmin token: empty token in response");
-    lastError = "Garmin auth failed";
-    return "";
-  }
-  return payload;
+// Garmin data comes via the Cloudflare Worker relay (see worker/),
+// NOT directly from Garmin. The ESP32 cannot speak TLS 1.3 and
+// Garmin requires it — see the file header. The Worker returns
+// Garmin's SummarizedActivityDTO array unchanged, so the parsing
+// below is the same as it was for a direct Garmin response.
+static String isoDate(const struct tm &d) {
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%04d-%02d-%02d",
+           d.tm_year + 1900, d.tm_mon + 1, d.tm_mday);
+  return String(buf);
 }
 
 // Sport group from Garmin's activityType.typeKey (a string, e.g.
@@ -499,39 +366,49 @@ static String sportGroup(const String &typeKey) {
   return "Other";
 }
 
-// Format a local date as YYYY-MM-DD for Garmin's startDate/endDate.
-static String isoDate(const struct tm &d) {
-  char buf[16];
-  snprintf(buf, sizeof(buf), "%04d-%02d-%02d",
-           d.tm_year + 1900, d.tm_mon + 1, d.tm_mday);
-  return String(buf);
-}
-
-static bool fetchWeek(const String &token) {
+// Format a local date as YYYY-MM-DD for the Worker's startDate/endDate.
+static bool fetchWeek() {
   struct tm sun; time_t su = sundayEpoch(); localtime_r(&su, &sun);
-  int code = 0;
-  // Activity search, from Garmin's Personal API spec (verified in
-  // garminconnect-js searchActivities, live-verified on a real
-  // account): GET /activitylist-service/activities/search/activities
-  // with startDate/endDate as YYYY-MM-DD (local start date,
-  // inclusive), start = zero-based offset, limit = page size.
-  // Do NOT pass a subtype as activityType — that is a 400; we fetch
-  // all types and group them locally via activityType.typeKey.
-  String url = String(GARMIN_API_BASE) +
-               "/activitylist-service/activities/search/activities" +
-               "?startDate=" + isoDate(sun) +
-               "&endDate=" + isoDate(nowLocal) +
-               "&start=0&limit=" + String(GARMIN_ACTIVITIES_PER_PAGE);
-  String payload = httpGet(url, token, code);
+  // The Worker URL is stored as the full /activities URL. If the
+  // user pasted just the Worker root, append /activities here.
+  String url = g_workerUrl;
+  url.trim();
+  if (!url.endsWith("/activities")) {
+    if (url.endsWith("/")) url += "activities";
+    else url += "/activities";
+  }
+  url += "?startDate=" + isoDate(sun) +
+         "&endDate=" + isoDate(nowLocal);
+  WiFiClientSecure client;
+  client.setInsecure();  // Cloudflare edge, personal display. See README.
+  client.setTimeout(HTTP_TIMEOUT_MS / 1000);
+  HTTPClient http;
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  http.begin(client, url);
+  http.addHeader("X-Relay-Token", g_relayToken);
+  http.addHeader("Accept", "application/json");
+  unsigned long t0 = millis();
+  int code = http.GET();
+  Serial.printf("Worker GET: HTTP %d in %lu ms, error: %s\n",
+                code, millis() - t0, http.errorToString(code).c_str());
+  String payload = http.getString();
+  http.end();
   if (code != HTTP_CODE_OK) {
-    Serial.printf("Garmin activities: HTTP %d %s\n", code, payload.c_str());
-    if (code == 401 || code == 403) {
-      // A 401/403 here with a just-minted token still means the key
-      // is the problem — same distinct error as the token exchange.
-      Serial.println("Garmin activities: key expired or invalid — enter a new key in Setup");
-      lastError = KEY_EXPIRED_MSG;
+    Serial.printf("Worker activities: HTTP %d %s\n", code, payload.c_str());
+    if (code == 401) {
+      // The Worker returns 401 for two different reasons, and the
+      // body tells them apart: "unauthorized" is the relay token,
+      // "garmin token failed" is the Garmin key. The display shows
+      // the matching distinct error so the fix is obvious.
+      if (payload.indexOf("garmin") >= 0) {
+        Serial.println("Worker: Garmin key expired or invalid — rotate it on the Worker (wrangler secret put GARMIN_API_KEY)");
+        lastError = KEY_EXPIRED_MSG;
+      } else {
+        Serial.println("Worker: relay token rejected — check the token in Setup");
+        lastError = RELAY_TOKEN_MSG;
+      }
     } else {
-      lastError = "Garmin activities failed";
+      lastError = "Garmin relay failed";
     }
     return false;
   }
@@ -609,18 +486,13 @@ static bool fetchWeek(const String &token) {
   return true;
 }
 
-// One full data update: Wi-Fi + NTP + Garmin. Stats are reset first so
-// a /refresh does not double-count the week.
+// One full data update: Wi-Fi + NTP + Worker relay. Stats are reset
+// first so a /refresh does not double-count the week.
 static bool updateData() {
   stats = WeekStats();
   lastError = "";
   bool ok = connectWiFi() && syncTime();
-  String token = "";
-  if (ok) {
-    token = fetchGarminAccessToken();
-    if (token.length() == 0) ok = false;
-  }
-  if (ok) ok = fetchWeek(token);
+  if (ok) ok = fetchWeek();
   return ok;
 }
 
@@ -955,8 +827,14 @@ static void handleRoot() {
     html += "<p>Last update failed: " + htmlEscape(lastError) + ".";
     if (lastError == KEY_EXPIRED_MSG) {
       html += " The Garmin key has expired (keys last at most 1 year) "
-              "or is invalid — <a href=\"/setup\">enter a new key in "
-              "Setup</a>. No reflash needed.";
+              "or is invalid — rotate it on the Worker with "
+              "`wrangler secret put GARMIN_API_KEY`, then deploy. "
+              "No ESP32 change needed.";
+    }
+    if (lastError == RELAY_TOKEN_MSG) {
+      html += " The relay token does not match the Worker's "
+              "RELAY_TOKEN secret — <a href=\"/setup\">check it in "
+              "Setup</a>.";
     }
     html += "</p>";
   }
@@ -1028,10 +906,12 @@ static void handleRefresh() {
 }
 
 // ---------------------------------------------------------------- setup page
-// GET /setup — the settings form. The Wi-Fi password and Garmin key are
-// never echoed back: those fields are left blank, and blank means
-// "keep the saved value". Only the SSID, timezone and refresh hour
-// are prefilled. Nothing secret is printed to Serial, ever.
+// GET /setup — the settings form. The Wi-Fi password and relay
+// token are never echoed back: those fields are left blank, and
+// blank means "keep the saved value". Only the SSID, Worker URL,
+// timezone and refresh hour are prefilled. Nothing secret is
+// printed to Serial, ever. The Garmin key is not a field here at
+// all — it lives only as a Worker secret (see worker/README.md).
 static void handleSetup() {
   String html =
     "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
@@ -1049,20 +929,29 @@ static void handleSetup() {
     "<p>Settings are stored on the device (Preferences) — nothing is "
     "hard-coded in the firmware. Wi-Fi SSID saved: " +
     String(g_wifiSsid.length() > 0 ? "yes" : "no") +
-    ". Garmin key saved: " +
-    String(g_garminKey.length() > 0 ? "yes" : "no") + ".</p>"
+    ". Worker URL saved: " +
+    String(g_workerUrl.length() > 0 ? "yes" : "no") +
+    ". Relay token saved: " +
+    String(g_relayToken.length() > 0 ? "yes" : "no") + ".</p>"
     "<form method=\"POST\" action=\"/save\">"
     "<label>Wi-Fi SSID</label>"
     "<input type=\"text\" name=\"ssid\" value=\"" + htmlEscape(g_wifiSsid) + "\" required>"
     "<label>Wi-Fi password</label>"
     "<input type=\"password\" name=\"pass\" placeholder=\"Leave blank to keep the saved password\">"
-    "<label>Garmin Personal API key</label>"
-    "<input type=\"password\" name=\"key\" placeholder=\"Leave blank to keep the saved key\">"
-    "<p>Create the key on Garmin Connect Web (Settings &gt; Personal API "
-    "Key), 1 year expiry. It is shown only once — if you lose it, "
-    "delete it there and make a new one. Garmin emails a reminder "
-    "about a week before it expires. Replacing it is just this page: "
-    "paste the new key here and save — no reflash, no file to edit.</p>"
+    "<label>Cloudflare Worker URL</label>"
+    "<input type=\"text\" name=\"worker_url\" value=\"" + htmlEscape(g_workerUrl) + "\" required>"
+    "<p>Full /activities URL from the deployed Worker, e.g. "
+    "https://garmin-epd-relay.&lt;your-subdomain&gt;.workers.dev/activities "
+    "— see worker/README.md. The ESP32 cannot call Garmin directly: "
+    "Garmin requires TLS 1.3 and this device only speaks TLS 1.2, so "
+    "the Worker does the Garmin call and hands the device the data.</p>"
+    "<label>Relay token</label>"
+    "<input type=\"password\" name=\"relay_token\" placeholder=\"Leave blank to keep the saved token\">"
+    "<p>The same RELAY_TOKEN secret set on the Worker with "
+    "`wrangler secret put RELAY_TOKEN`. The Garmin key itself is "
+    "not entered here — it lives only as the Worker's GARMIN_API_KEY "
+    "secret, and is rotated there (see worker/README.md), not on "
+    "this page.</p>"
     "<label>Timezone (POSIX TZ string)</label>"
     "<input type=\"text\" name=\"tz\" value=\"" + htmlEscape(g_tzStr) + "\">"
     "<p>Default is America/Chicago. Only change this if you move timezones.</p>"
@@ -1077,7 +966,7 @@ static void handleSetup() {
     "</form>"
     "<p><a href=\"/\">Back to the display</a></p>"
     "<form method=\"POST\" action=\"/clear\" "
-    "onsubmit=\"return confirm('Forget the saved Wi-Fi, Garmin key and settings, and reboot into setup?');\">"
+    "onsubmit=\"return confirm('Forget the saved Wi-Fi, Worker URL, relay token and settings, and reboot into setup?');\">"
     "<input type=\"submit\" value=\"Forget saved settings\">"
     "</form>"
     "</main></body></html>";
@@ -1085,25 +974,28 @@ static void handleSetup() {
 }
 
 // POST /save — store the form values in Preferences, then reboot so
-// the device comes back up with the new settings and fetches Garmin.
+// the device comes back up with the new settings and fetches via
+// the Worker relay.
 static void handleSave() {
   String ssid = webServer.arg("ssid"); ssid.trim();
   String pass = webServer.arg("pass");  // blank = keep saved password
-  String key = webServer.arg("key"); key.trim();  // blank = keep saved key
+  String workerUrl = webServer.arg("worker_url"); workerUrl.trim();
+  String relayToken = webServer.arg("relay_token"); relayToken.trim();  // blank = keep saved token
   String tz = webServer.arg("tz"); tz.trim();
   String hrArg = webServer.arg("refresh2_hour");
   int hour = hrArg.length() > 0 ? hrArg.toInt() : g_secondRefreshHour;
 
   String newSsid = ssid.length() > 0 ? ssid : g_wifiSsid;
   String newPass = pass.length() > 0 ? pass : g_wifiPass;
-  String newKey = key.length() > 0 ? key : g_garminKey;
+  String newWorkerUrl = workerUrl.length() > 0 ? workerUrl : g_workerUrl;
+  String newRelayToken = relayToken.length() > 0 ? relayToken : g_relayToken;
   String newTz = tz.length() > 0 ? tz : g_tzStr;
   if (hour < 0 || hour > 23) hour = g_secondRefreshHour;
 
-  if (newSsid.length() == 0 || newKey.length() == 0) {
+  if (newSsid.length() == 0 || newWorkerUrl.length() == 0 || newRelayToken.length() == 0) {
     webServer.send(400, "text/html",
-      "<!DOCTYPE html><html><body><p>Wi-Fi SSID and Garmin key are both "
-      "required. <a href=\"/setup\">Back to setup</a></p></body></html>");
+      "<!DOCTYPE html><html><body><p>Wi-Fi SSID, Worker URL and relay "
+      "token are all required. <a href=\"/setup\">Back to setup</a></p></body></html>");
     return;
   }
 
@@ -1111,11 +1003,14 @@ static void handleSave() {
   prefs.begin("garmin-epd", false);
   prefs.putString("wifi_ssid", newSsid);
   prefs.putString("wifi_pass", newPass);
-  prefs.putString("garmin_key", newKey);
+  prefs.putString("worker_url", newWorkerUrl);
+  prefs.putString("relay_token", newRelayToken);
+  prefs.remove("garmin_key");  // old firmware stored the key here; it is no longer used
   prefs.putString("tz", newTz);
   prefs.putUChar("refresh2_hr", (uint8_t)hour);
   prefs.end();
-  g_wifiSsid = newSsid; g_wifiPass = newPass; g_garminKey = newKey;
+  g_wifiSsid = newSsid; g_wifiPass = newPass;
+  g_workerUrl = newWorkerUrl; g_relayToken = newRelayToken;
   g_tzStr = newTz; g_secondRefreshHour = hour;
   Serial.println("Setup: settings saved.");
   // After reboot the device is in station mode only, so the
@@ -1298,7 +1193,7 @@ void setup() {
 
   if (setupMode) {
     lastError = "No setup yet — join garmin-epd, open 192.168.4.1/setup";
-    Serial.println("No Wi-Fi/Garmin credentials stored.");
+    Serial.println("No Wi-Fi/Worker credentials stored.");
     Serial.println("Setup mode: join the garmin-epd network and open http://192.168.4.1/setup");
     renderAll(false);
     Serial.println("Web setup running at http://192.168.4.1/setup — staying awake, no deep sleep.");
