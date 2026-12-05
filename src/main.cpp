@@ -371,6 +371,37 @@ static void probeGarminHost() {
   Serial.printf("Garmin probe: GET / -> HTTP %d in %lu ms, error: %s\n",
                 code, elapsed, http.errorToString(code).c_str());
   http.end();
+  // TCP vs TLS split: plain TCP (no TLS) to the same Garmin IP.
+  // If this connects, TCP is fine and the TLS handshake is the
+  // failure. If this is also refused, TCP 443 out of this ESP32
+  // is blocked somewhere before Garmin.
+  {
+    WiFiClient plain;
+    plain.setTimeout(HTTP_TIMEOUT_MS / 1000);
+    unsigned long t1 = millis();
+    bool ok = plain.connect(garminIP, 443);
+    Serial.printf("Garmin probe: plain TCP to %s:443 connected=%d in %lu ms\n",
+                  garminIP.toString().c_str(), ok ? 1 : 0, millis() - t1);
+    if (ok) plain.stop();
+  }
+  // Garmin vs everything else: HTTPS GET to a known-good host.
+  // If this works, outbound HTTPS from the ESP32 works in
+  // general and the failure is Garmin / Cloudflare specific.
+  // If this also fails, outbound TCP 443 from this ESP32 is
+  // blocked generally (router, firewall, or ESP network stack).
+  {
+    WiFiClientSecure client2;
+    client2.setInsecure();
+    client2.setTimeout(HTTP_TIMEOUT_MS / 1000);
+    HTTPClient http2;
+    http2.setTimeout(HTTP_TIMEOUT_MS);
+    unsigned long t2 = millis();
+    http2.begin(client2, "https://example.com/");
+    int code2 = http2.GET();
+    Serial.printf("Garmin probe: GET https://example.com/ -> HTTP %d in %lu ms, error: %s\n",
+                  code2, millis() - t2, http2.errorToString(code2).c_str());
+    http2.end();
+  }
   Serial.printf("Garmin probe: free heap after %u\n", ESP.getFreeHeap());
 }
 
