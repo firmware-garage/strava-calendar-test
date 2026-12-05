@@ -562,7 +562,9 @@ static void drawHeader(Adafruit_GFX &gfx) {
   // December 5, 2026"); it now heads the stats panel instead.
   gfx.setFont(&FreeSansBold18pt7b);
   gfx.setTextColor(GxEPD_BLACK);
-  gfx.setCursor(32, 52);
+  // Baseline 56: the 18pt text then sits centred in the 12-84 box
+  // (top ~38, bottom ~61, centre ~49 vs box centre 48).
+  gfx.setCursor(32, 56);
   gfx.printf("%s, %s %d, %d", DAY_NAMES[nowLocal.tm_wday],
                   MONTH_NAMES[nowLocal.tm_mon], nowLocal.tm_mday,
                   nowLocal.tm_year + 1900);
@@ -735,11 +737,13 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
   char elevBuf[24]; snprintf(elevBuf, sizeof(elevBuf), "%d ft", (int)toFeet(stats.totalElevationM));
   row2("Elevation", String(elevBuf));
 
-  cy += 2;
   gfx.drawLine(cx, cy, x + w - 18, cy, GxEPD_BLACK);
   cy += 6;
   gfx.setFont(&FreeSansBold12pt7b);
-  gfx.setCursor(cx, cy + 16); gfx.print("Cycling");
+  // Baseline +14 (was +16) and the upper line 2px higher: the
+  // descenders of "y" and "g" now stop ~4px above the lower line
+  // instead of touching it.
+  gfx.setCursor(cx, cy + 14); gfx.print("Cycling");
   gfx.drawLine(cx, cy + 22, x + w - 18, cy + 22, GxEPD_BLACK);
   cy += 26;
 
@@ -749,16 +753,14 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
   // ("Max Powe500 W") because the label itself was wider than the
   // gap to the value. Stacked, a value has the full cell width.
   int halfW = (w - 36) / 2;
-  // Rows are 52px now (was 48): label at +12, value at +36, so the
-  // value no longer crowds the label above it. The extra height is
-  // paid for by the tighter section gaps above/below, so the pie
-  // and legend below still fit the panel.
+  // Rows are 52px: label at +16, value at +40, so the label/value
+  // pair sits centred in the row instead of crowding the top.
   auto cycleCell = [&](int cellX, const char* label, const String &value) {
     gfx.setFont(&FreeSans9pt7b);
-    gfx.setCursor(cellX, cy + 12);
+    gfx.setCursor(cellX, cy + 16);
     gfx.print(label);
     gfx.setFont(&FreeSansBold12pt7b);
-    gfx.setCursor(cellX, cy + 36);
+    gfx.setCursor(cellX, cy + 40);
     gfx.print(value);
   };
   cycleCell(cx, "Max Power",
@@ -773,11 +775,11 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
             stats.longestRideM > 0 ? fmtMiles(stats.longestRideM) : "--");
   cy += 52;
 
-  cy += 2;
   gfx.drawLine(cx, cy, x + w - 18, cy, GxEPD_BLACK);
   cy += 6;
   gfx.setFont(&FreeSansBold12pt7b);
-  gfx.setCursor(cx, cy + 16); gfx.print("Time by sport");
+  // Same as Cycling: word up so the "y" in "by" clears the line.
+  gfx.setCursor(cx, cy + 14); gfx.print("Time by sport");
   gfx.drawLine(cx, cy + 22, x + w - 18, cy + 22, GxEPD_BLACK);
   cy += 26;
 
@@ -817,6 +819,19 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
   // rows (42px each) ran past the panel.
   int lx = px + pr + 14, ly = pieTop + 6;
   gfx.setFont(&FreeSans9pt7b);
+  // Column edges for the legend numbers, measured from the widest
+  // plausible field in each column. Every row's time is right-
+  // aligned to timeEdge, distance to distEdge, percent to the
+  // panel's right edge, so the two commas in each line sit at the
+  // same x as the commas in the lines above and below.
+  auto textW = [&](const char* t) {
+    int16_t bx, by; uint16_t bw, bh;
+    gfx.getTextBounds(t, 0, 0, &bx, &by, &bw, &bh);
+    return (int)bw;
+  };
+  int pctEdge = x + w - 18;
+  int distEdge = pctEdge - textW("100%") - 8;
+  int timeEdge = distEdge - textW("100.0 mi,") - 8;
   auto legendRow = [&](int pattern, const char* name, long sec, double distM) {
     // Swatch matches the donut slice pattern: solid, hatch, dots,
     // or white outline.
@@ -830,18 +845,25 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
       gfx.fillCircle(lx + 4, ly + 5, 1, GxEPD_BLACK);
       gfx.fillCircle(lx + 10, ly + 5, 1, GxEPD_BLACK);
     }
-    // Sport name stays left-justified; the numbers are right-
-    // justified to the panel's right edge, so the columns line up.
+    // Sport name stays left-justified; each number field is right-
+    // aligned to its own column edge, so the commas line up.
     gfx.setCursor(lx + 20, ly + 9);
     gfx.print(name);
     int pct = total > 0 ? (int)(100.0 * sec / total + 0.5) : 0;
-    char dataBuf[48];
-    snprintf(dataBuf, sizeof(dataBuf), "%s, %s, %d%%",
-             fmtHours(sec).c_str(), fmtMiles(distM).c_str(), pct);
     int16_t bx, by; uint16_t bw, bh;
-    gfx.getTextBounds(dataBuf, 0, 0, &bx, &by, &bw, &bh);
-    gfx.setCursor(x + w - 18 - bw, ly + 9);
-    gfx.print(dataBuf);
+    char fieldBuf[24];
+    snprintf(fieldBuf, sizeof(fieldBuf), "%s,", fmtHours(sec).c_str());
+    gfx.getTextBounds(fieldBuf, 0, 0, &bx, &by, &bw, &bh);
+    gfx.setCursor(timeEdge - bw, ly + 9);
+    gfx.print(fieldBuf);
+    snprintf(fieldBuf, sizeof(fieldBuf), "%s,", fmtMiles(distM).c_str());
+    gfx.getTextBounds(fieldBuf, 0, 0, &bx, &by, &bw, &bh);
+    gfx.setCursor(distEdge - bw, ly + 9);
+    gfx.print(fieldBuf);
+    snprintf(fieldBuf, sizeof(fieldBuf), "%d%%", pct);
+    gfx.getTextBounds(fieldBuf, 0, 0, &bx, &by, &bw, &bh);
+    gfx.setCursor(pctEdge - bw, ly + 9);
+    gfx.print(fieldBuf);
     ly += 20;
   };
   if (stats.rideSec > 0) legendRow(0, "Cycling", stats.rideSec, stats.rideDistM);
