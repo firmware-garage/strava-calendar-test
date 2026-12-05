@@ -522,48 +522,31 @@ static int daysInMonth(int y, int m) {  // m: 0-11
 
 static void drawHeader(Adafruit_GFX &gfx) {
   gfx.drawRect(16, 12, 768, 72, GxEPD_BLACK);
-  // Date at 18pt, not 24pt: at 24pt "Friday, December 4, 2026"
-  // ran past x=468 and over the week range. At 18pt it ends well
-  // before the right-aligned week range.
+  // Date at 18pt on the left. The week range used to live on the
+  // right here and overlapped the date on long days ("Saturday,
+  // December 5, 2026"); it now heads the stats panel instead.
   gfx.setFont(&FreeSansBold18pt7b);
   gfx.setTextColor(GxEPD_BLACK);
   gfx.setCursor(32, 52);
   gfx.printf("%s, %s %d, %d", DAY_NAMES[nowLocal.tm_wday],
                   MONTH_NAMES[nowLocal.tm_mon], nowLocal.tm_mday,
                   nowLocal.tm_year + 1900);
-  // Week range + updated time, right-aligned to x=768 (inside the
-  // box, right edge 784 minus 16 margin) using text bounds, so a
-  // long date on the left can never run into them.
-  struct tm sat; time_t s = saturdayEpoch(); localtime_r(&s, &sat);
-  struct tm sun; time_t su = sundayEpoch(); localtime_r(&su, &sun);
-  char weekBuf[64];
-  snprintf(weekBuf, sizeof(weekBuf), "Week: Sun %s %d - Sat %s %d, %d",
-           (sun.tm_mon == 0 ? "Jan" : sun.tm_mon == 1 ? "Feb" : sun.tm_mon == 2 ? "Mar" :
-            sun.tm_mon == 3 ? "Apr" : sun.tm_mon == 4 ? "May" : sun.tm_mon == 5 ? "Jun" :
-            sun.tm_mon == 6 ? "Jul" : sun.tm_mon == 7 ? "Aug" : sun.tm_mon == 8 ? "Sep" :
-            sun.tm_mon == 9 ? "Oct" : sun.tm_mon == 10 ? "Nov" : "Dec"),
-           sun.tm_mday,
-           (sat.tm_mon == 0 ? "Jan" : sat.tm_mon == 1 ? "Feb" : sat.tm_mon == 2 ? "Mar" :
-            sat.tm_mon == 3 ? "Apr" : sat.tm_mon == 4 ? "May" : sat.tm_mon == 5 ? "Jun" :
-            sat.tm_mon == 6 ? "Jul" : sat.tm_mon == 7 ? "Aug" : sat.tm_mon == 8 ? "Sep" :
-            sat.tm_mon == 9 ? "Oct" : sat.tm_mon == 10 ? "Nov" : "Dec"),
-           sat.tm_mday, sat.tm_year + 1900);
-  int16_t bx, by; uint16_t bw, bh;
-  gfx.setFont(&FreeSansBold12pt7b);
-  gfx.getTextBounds(weekBuf, 0, 0, &bx, &by, &bw, &bh);
-  gfx.setCursor(768 - bw, 42);
-  gfx.print(weekBuf);
-  // AM/PM from the actual hour — the old code hardcoded "AM", so
-  // 10:30 PM showed as "10:30 AM".
+  // "Updated" stacked above the time, both right-aligned to x=768
+  // (box right edge 784 minus 16 margin), in 9pt, in the lower
+  // right corner of the header box.
   int h12 = nowLocal.tm_hour % 12;
   if (h12 == 0) h12 = 12;
-  char updBuf[48];
-  snprintf(updBuf, sizeof(updBuf), "Updated %d:%02d %s",
+  char timeBuf[16];
+  snprintf(timeBuf, sizeof(timeBuf), "%d:%02d %s",
            h12, nowLocal.tm_min, nowLocal.tm_hour < 12 ? "AM" : "PM");
-  gfx.setFont(&FreeSans12pt7b);
-  gfx.getTextBounds(updBuf, 0, 0, &bx, &by, &bw, &bh);
+  int16_t bx, by; uint16_t bw, bh;
+  gfx.setFont(&FreeSans9pt7b);
+  gfx.getTextBounds("Updated", 0, 0, &bx, &by, &bw, &bh);
+  gfx.setCursor(768 - bw, 48);
+  gfx.print("Updated");
+  gfx.getTextBounds(timeBuf, 0, 0, &bx, &by, &bw, &bh);
   gfx.setCursor(768 - bw, 68);
-  gfx.print(updBuf);
+  gfx.print(timeBuf);
 }
 
 static void drawCalendar(Adafruit_GFX &gfx, int x, int y, int w, int h) {
@@ -671,10 +654,27 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
   int cx = x + 18;
   int cy = y + 14;
 
-  gfx.setFont(&FreeSansBold18pt7b);
-  gfx.setCursor(cx, cy + 22); gfx.print("THIS WEEK");
-  gfx.drawLine(cx, cy + 30, x + w - 18, cy + 30, GxEPD_BLACK);
-  cy += 38;
+  // The week range heads this panel now, in place of "THIS WEEK":
+  // "Sun Nov 29 - Sat Dec 5, 2026", 12pt bold, fits the panel
+  // width where 18pt would not.
+  struct tm sat; time_t s = saturdayEpoch(); localtime_r(&s, &sat);
+  struct tm sun; time_t su = sundayEpoch(); localtime_r(&su, &sun);
+  char weekBuf[64];
+  snprintf(weekBuf, sizeof(weekBuf), "Sun %s %d - Sat %s %d, %d",
+           (sun.tm_mon == 0 ? "Jan" : sun.tm_mon == 1 ? "Feb" : sun.tm_mon == 2 ? "Mar" :
+            sun.tm_mon == 3 ? "Apr" : sun.tm_mon == 4 ? "May" : sun.tm_mon == 5 ? "Jun" :
+            sun.tm_mon == 6 ? "Jul" : sun.tm_mon == 7 ? "Aug" : sun.tm_mon == 8 ? "Sep" :
+            sun.tm_mon == 9 ? "Oct" : sun.tm_mon == 10 ? "Nov" : "Dec"),
+           sun.tm_mday,
+           (sat.tm_mon == 0 ? "Jan" : sat.tm_mon == 1 ? "Feb" : sat.tm_mon == 2 ? "Mar" :
+            sat.tm_mon == 3 ? "Apr" : sat.tm_mon == 4 ? "May" : sat.tm_mon == 5 ? "Jun" :
+            sat.tm_mon == 6 ? "Jul" : sat.tm_mon == 7 ? "Aug" : sat.tm_mon == 8 ? "Sep" :
+            sat.tm_mon == 9 ? "Oct" : sat.tm_mon == 10 ? "Nov" : "Dec"),
+           sat.tm_mday, sat.tm_year + 1900);
+  gfx.setFont(&FreeSansBold12pt7b);
+  gfx.setCursor(cx, cy + 16); gfx.print(weekBuf);
+  gfx.drawLine(cx, cy + 22, x + w - 18, cy + 22, GxEPD_BLACK);
+  cy += 28;
 
   gfx.setFont(&FreeSansBold12pt7b);
   auto row2 = [&](const char* label, const String &value) {
@@ -695,35 +695,35 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
   gfx.drawLine(cx, cy, x + w - 18, cy, GxEPD_BLACK);
   cy += 8;
   gfx.setFont(&FreeSansBold12pt7b);
-  gfx.setCursor(cx, cy + 16); gfx.print("CYCLING");
+  gfx.setCursor(cx, cy + 16); gfx.print("Cycling");
   gfx.drawLine(cx, cy + 22, x + w - 18, cy + 22, GxEPD_BLACK);
   cy += 28;
 
-  // 2x2 grid: each cell is half the panel wide, label on the left,
-  // value right-aligned inside its own cell. The old fixed columns
-  // (label at +0/+196, value at +118/+308) overlapped as soon as a
-  // value was wider than the gap, e.g. "500 W" into "Zone 2 Time".
-  gfx.setFont(&FreeSansBold12pt7b);
-  auto cycleCell = [&](int cellX, int cellW, const char* label, const String &value) {
-    gfx.setCursor(cellX, cy + 16);
+  // 2x2 grid, label stacked above value in each half-width cell:
+  // label in 9pt, value in 12pt bold below it, both left-aligned.
+  // The old same-line label + right-aligned value still overlapped
+  // ("Max Powe500 W") because the label itself was wider than the
+  // gap to the value. Stacked, a value has the full cell width.
+  int halfW = (w - 36) / 2;
+  auto cycleCell = [&](int cellX, const char* label, const String &value) {
+    gfx.setFont(&FreeSans9pt7b);
+    gfx.setCursor(cellX, cy + 12);
     gfx.print(label);
-    int16_t bx, by; uint16_t bw, bh;
-    gfx.getTextBounds(value, 0, 0, &bx, &by, &bw, &bh);
-    gfx.setCursor(cellX + cellW - bw, cy + 16);
+    gfx.setFont(&FreeSansBold12pt7b);
+    gfx.setCursor(cellX, cy + 30);
     gfx.print(value);
   };
-  int halfW = (w - 36) / 2;
-  cycleCell(cx, halfW, "Max Power",
+  cycleCell(cx, "Max Power",
             stats.hasPower || stats.maxWatts > 0 ? String(stats.maxWatts) + " W" : "--");
-  cycleCell(cx + halfW, halfW, "Zone 2 Time",
+  cycleCell(cx + halfW, "Zone 2 Time",
             stats.z2Sec > 0 ? fmtHours1dp(stats.z2Sec) : "--");
-  cy += 28;
-  cycleCell(cx, halfW, "Avg Power",
+  cy += 38;
+  cycleCell(cx, "Avg Power",
             stats.rideAvgWattsSec > 0
               ? String((int)(stats.rideAvgWattsSum / stats.rideAvgWattsSec)) + " W" : "--");
-  cycleCell(cx + halfW, halfW, "Longest Ride",
+  cycleCell(cx + halfW, "Longest Ride",
             stats.longestRideM > 0 ? fmtMiles(stats.longestRideM) : "--");
-  cy += 28;
+  cy += 38;
 
   cy += 4;
   gfx.drawLine(cx, cy, x + w - 18, cy, GxEPD_BLACK);
