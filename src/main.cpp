@@ -143,6 +143,10 @@ struct WeekStats {
 };
 
 static WeekStats stats;
+// One flag per day of the current month (index 1-31): true when at
+// least one activity started that day. Filled in fetchWeek() from
+// the month's activities, drawn as a dot in drawCalendar().
+static bool activityDays[32] = {false};
 static String lastError = "";
 
 // Distinct error shown when the Garmin key is expired or invalid
@@ -375,6 +379,18 @@ static String sportGroup(const String &typeKey) {
 // Format a local date as YYYY-MM-DD for the Worker's startDate/endDate.
 static bool fetchWeek() {
   struct tm sun; time_t su = sundayEpoch(); localtime_r(&su, &sun);
+  // Fetch the whole month, not just the week: the calendar dots
+  // need every activity day from the 1st through today. Week stats
+  // are still computed only from activities on or after Sunday
+  // (see the date check in the loop below), so the totals do not
+  // change — only the date range fetched does.
+  struct tm first; time_t f = mktime(&nowLocal); localtime_r(&f, &first);
+  first.tm_mday = 1; first.tm_hour = 0; first.tm_min = 0; first.tm_sec = 0;
+  first.tm_isdst = -1;
+  mktime(&first);
+  String monthStart = isoDate(first);
+  String weekStart = isoDate(sun);
+  String todayStr = isoDate(nowLocal);
   // The Worker URL is stored as the full /activities URL. If the
   // user pasted just the Worker root, append /activities here.
   String url = g_workerUrl;
@@ -383,8 +399,8 @@ static bool fetchWeek() {
     if (url.endsWith("/")) url += "activities";
     else url += "/activities";
   }
-  url += "?startDate=" + isoDate(sun) +
-         "&endDate=" + isoDate(nowLocal);
+  url += "?startDate=" + monthStart +
+         "&endDate=" + todayStr;
   WiFiClientSecure client;
   client.setInsecure();  // Cloudflare edge, personal display. See README.
   client.setTimeout(HTTP_TIMEOUT_MS / 1000);
@@ -430,6 +446,7 @@ static bool fetchWeek() {
   filter[0]["avgPower"] = true;
   filter[0]["maxPower"] = true;
   filter[0]["powerTimeInZone_2"] = true;
+  filter[0]["startTimeLocal"] = true;
   filter[0]["activityType"]["typeKey"] = true;
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, payload,
@@ -440,10 +457,28 @@ static bool fetchWeek() {
     return false;
   }
   JsonArray acts = doc.as<JsonArray>();
-  stats.activityCount = acts.size();
-  Serial.printf("Garmin: %d activities since Sunday\n", stats.activityCount);
+  for (int d = 1; d < 32; d++) activityDays[d] = false;
+  Serial.printf("Garmin: %d activities this month\n", acts.size());
 
+  stats.activityCount = 0;
   for (JsonObject a : acts) {
+    // Activity date, from startTimeLocal ("2026-12-04 10:30:00").
+    // The dot is set for every activity in the month, even one
+    // before Sunday; the week stats below are only for activities
+    // on or after Sunday.
+    String actDate = "";
+    const char* stl = a["startTimeLocal"];
+    if (stl) actDate = String(stl).substring(0, 10);
+    int actDay = 0;
+    if (actDate.length() == 10 && actDate.substring(0, 7) == todayStr.substring(0, 7)) {
+      actDay = actDate.substring(8, 10).toInt();
+      if (actDay >= 1 && actDay <= 31) activityDays[actDay] = true;
+    }
+    if (actDate.length() > 0 && actDate < weekStart) {
+      // Before this week: dot only, no week stats.
+      continue;
+    }
+    stats.activityCount++;
     // activityType is an object: {"typeKey": "cycling", ...}.
     String typeKey = "";
     const char* tk = a["activityType"]["typeKey"];
@@ -606,6 +641,11 @@ static void drawCalendar(Adafruit_GFX &gfx, int x, int y, int w, int h) {
     gfx.setCursor(cx + 14, cy + cellH / 2 + 5);
     gfx.printf("%d", d);
     gfx.setTextColor(GxEPD_BLACK);
+    // Dot in the lower right corner of any day with an activity.
+    // The day number is top-left, so the dot cannot run into it.
+    if (d >= 1 && d <= 31 && activityDays[d]) {
+      gfx.fillCircle(cx + cellW - 9, cy + cellH - 9, 3, GxEPD_BLACK);
+    }
   }
   // No footer note: the highlighted day is self-evident, and the
   // note used to overlap the last calendar row.
@@ -707,29 +747,29 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
   int halfW = (w - 36) / 2;
   auto cycleCell = [&](int cellX, const char* label, const String &value) {
     gfx.setFont(&FreeSans9pt7b);
-    gfx.setCursor(cellX, cy + 12);
+    gfx.setCursor(cellX, cy + 13);
     gfx.print(label);
     gfx.setFont(&FreeSansBold12pt7b);
-    gfx.setCursor(cellX, cy + 30);
+    gfx.setCursor(cellX, cy + 34);
     gfx.print(value);
   };
   cycleCell(cx, "Max Power",
             stats.hasPower || stats.maxWatts > 0 ? String(stats.maxWatts) + " W" : "--");
   cycleCell(cx + halfW, "Zone 2 Time",
             stats.z2Sec > 0 ? fmtHours1dp(stats.z2Sec) : "--");
-  cy += 38;
+  cy += 48;
   cycleCell(cx, "Avg Power",
             stats.rideAvgWattsSec > 0
               ? String((int)(stats.rideAvgWattsSum / stats.rideAvgWattsSec)) + " W" : "--");
   cycleCell(cx + halfW, "Longest Ride",
             stats.longestRideM > 0 ? fmtMiles(stats.longestRideM) : "--");
-  cy += 38;
+  cy += 48;
 
   cy += 4;
   gfx.drawLine(cx, cy, x + w - 18, cy, GxEPD_BLACK);
   cy += 8;
   gfx.setFont(&FreeSansBold12pt7b);
-  gfx.setCursor(cx, cy + 16); gfx.print("TIME BY SPORT");
+  gfx.setCursor(cx, cy + 16); gfx.print("Time by sport");
   gfx.drawLine(cx, cy + 22, x + w - 18, cy + 22, GxEPD_BLACK);
   cy += 28;
 
