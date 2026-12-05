@@ -87,13 +87,21 @@
 #define GARMIN_TOKEN_URL "https://personal.connectapi.garmin.com/personalapitoken-service/personal-api/personal-api-key/token"
 
 // ---------- Web preview (no e-paper needed) ----------
-// With WEB_PREVIEW_ENABLED set to 1, the ESP32 starts an open Wi-Fi
-// access point named WEB_PREVIEW_AP_SSID at 192.168.4.1 and serves the
-// exact 800x480 display image at http://192.168.4.1/ (see src/main.cpp).
+// With WEB_PREVIEW_ENABLED set to 1, the ESP32 serves the exact
+// 800x480 display image on your home Wi-Fi, in station mode only,
+// at http://<mdns-name>.local/ (mDNS name is garmin-epd-<chip-id>,
+// printed on Serial at boot) or at its DHCP IP (see src/main.cpp).
 // The same drawing code renders to the e-paper and to a web canvas, so
 // the page shows pixel-for-pixel what the panel would show, at native
 // size. Preview mode stays awake to serve the page — use USB power,
 // not the 3x AA pack. Set to 0 for normal battery-powered daily mode.
+// The open Wi-Fi access point named WEB_PREVIEW_AP_SSID at
+// 192.168.4.1 is started ONLY in setup mode (no credentials stored
+// yet), because the device cannot join home Wi-Fi until you give it
+// the SSID/password. After setup there is no AP: AP+STA mode was
+// suspected of interfering with the outbound TLS connection to
+// Garmin (token exchange HTTP -1, while the same key worked from a
+// PC on the same network).
 // WEB_PREVIEW_DRAW_EPAPER: in preview mode, also draw to the panel.
 // Leave 0 while you have no panel attached — e-paper init can stall
 // waiting on the BUSY pin with nothing connected. Set to 1 once the

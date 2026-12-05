@@ -108,19 +108,23 @@ form — blank means "keep the saved value" — and neither is ever
 printed to Serial or shown on the preview page. Only the SSID,
 timezone and refresh hour are prefilled.
 
-**Changing settings later:** with the preview access point up
-(the default `WEB_PREVIEW_ENABLED` = 1), join **garmin-epd**, open
-http://192.168.4.1/ and use the **Setup** link, or go straight to
-http://192.168.4.1/setup. In normal battery mode the access point is
-not up, so use preview mode (USB power) to change settings. The
-setup page also has a **Forget saved settings** button, which clears
-Preferences and reboots back into setup mode.
+**Changing settings later:** after setup the device is in station
+mode only — there is no access point. Stay on your home Wi-Fi and
+open the preview at **http://&lt;mdns-name&gt;.local/** (the mDNS
+name is `garmin-epd-` plus the low 16 bits of the chip ID in hex,
+e.g. `garmin-epd-a1b2`, printed on Serial at boot), or at the DHCP
+IP printed on Serial, then use the **Setup** link, or go straight
+to `http://<mdns-name>.local/setup`. In normal battery mode the
+web server is not up, so use preview mode (USB power) to change
+settings. The setup page also has a **Forget saved settings**
+button, which clears Preferences and reboots back into setup mode
+(access point at 192.168.4.1 again).
 
 **No button-hold trigger:** holding BOOT (GPIO0) at reset puts the
 chip into the ROM download bootloader, so the sketch never runs —
 a button hold cannot open setup. The triggers are: missing
 credentials at boot, the Setup link / `/setup` route while the
-access point is up, and "Forget saved settings".
+preview is up, and "Forget saved settings".
 
 **Refresh schedule:** the display refreshes twice a day — at
 **midnight** (fixed, rolls the day over and picks up any new Garmin
@@ -133,25 +137,26 @@ the clock every 30 seconds and re-fetches at those times, as well as
 on manual Refresh. Setting the second hour to 0 means midnight only
 — one refresh a day.
 
-**More than one device on the same home Wi-Fi:** no special
-provision is needed. On the home network each device is a normal
-DHCP client (no fixed IP), each keeps its own Preferences, and the
-Garmin token exchange is stateless per request (a fresh 24-hour
-token per refresh, no refresh token to race over), so two devices
-pulling the same Garmin account just make duplicate reads. No mDNS
-or custom hostname is used. The only shared identifier is the
-preview access point: every device in setup/preview broadcasts the
+**More than one device on the same home Wi-Fi:** on the home
+network each device is a normal DHCP client (no fixed IP), each
+keeps its own Preferences, and the Garmin token exchange is
+stateless per request (a fresh 24-hour token per refresh, no
+refresh token to race over), so two devices pulling the same
+Garmin account just make duplicate reads. Each device also gets
+its own mDNS name (`garmin-epd-` + chip ID, see below), so they
+do not collide on the network. The only shared identifier is the
+setup-mode access point: every device in setup broadcasts the
 same SSID **`garmin-epd`** at 192.168.4.1, so set up one device at a
 time — if two are in setup at once, a phone joining `garmin-epd`
 may land on either one.
 
 ## Web preview — no e-paper needed
 
-With `WEB_PREVIEW_ENABLED` set to 1 in `include/config.h` (the default), the ESP32 starts an open Wi-Fi access point called `garmin-epd` and serves the display as a web page:
+With `WEB_PREVIEW_ENABLED` set to 1 in `include/config.h` (the default), the ESP32 serves the display as a web page on your home Wi-Fi, in station mode only (no access point after setup):
 
-1. Flash the firmware (with `include/secrets.h` filled in, as above — the preview still fetches real Garmin data over your home Wi-Fi).
-2. On a phone or laptop, join the Wi-Fi network **garmin-epd** (no password).
-3. Open **http://192.168.4.1/** in a browser.
+1. Flash the firmware, power over USB, and wait for it to join your home Wi-Fi (settings already saved from first-time setup).
+2. Stay on your home Wi-Fi — do not join any ESP32 network.
+3. Open **http://&lt;mdns-name&gt;.local/** in a browser, e.g. `http://garmin-epd-a1b2.local/`. The exact name is printed on Serial at boot, along with the DHCP IP, which works as a fallback if `.local` does not resolve on your computer.
 
 The page shows the exact 800×480 image the e-paper panel would show, at native size — 1:1 pixels, no scaling — served as a 1-bit BMP (`/display.bmp`). A **Refresh from Garmin** link re-fetches the week and redraws it, and a **Setup** link opens the setup page. In preview mode the display also re-fetches by itself at the scheduled refresh times (midnight and the second refresh hour), not only on manual Refresh.
 
@@ -160,7 +165,7 @@ How it works: all the drawing code in `src/main.cpp` now takes an `Adafruit_GFX 
 Notes:
 - Preview mode stays awake to serve the page, so it does **not** deep sleep. Use USB power, not the 3× AA pack, while previewing.
 - With no panel attached, the e-paper is skipped in preview mode (`WEB_PREVIEW_DRAW_EPAPER` is 0 by default) — e-paper init can stall on the BUSY pin with nothing connected. Once the panel is wired, set it to 1 if you want both the panel and the web page, or set `WEB_PREVIEW_ENABLED` to 0 for normal battery-powered daily operation.
-- The ESP32 is in AP+STA mode in preview: the access point is at 192.168.4.1, while the station still connects to your home Wi-Fi for NTP and Garmin. The preview access point is now called `garmin-epd` (it used to be `strava-epd`).
+- The ESP32 is in station mode only in preview (no access point after setup). The access point at 192.168.4.1, SSID `garmin-epd`, exists only in setup mode, when no credentials are stored yet. AP+STA mode was removed because it was suspected of interfering with the outbound TLS connection to Garmin (token exchange HTTP -1, while the same key worked from a PC on the same network). The mDNS name is unique per device (`garmin-epd-` + chip ID), so multiple devices on the same home Wi-Fi do not collide.
 
 ## ESP32-S3 Supermini build
 
@@ -188,7 +193,7 @@ What changes in the `esp32s3_supermini` env (see `platformio.ini` and `include/c
 | 3.3V | 3V3 |
 
 - **USB serial:** `ARDUINO_USB_CDC_ON_BOOT=1` and `ARDUINO_USB_MODE=1` are set, and setup waits 2 s after `Serial.begin()`. The S3 has native USB, so without CDC on boot the serial monitor stays blank. If the board does not appear, hold BOOT, tap RST, release BOOT, then upload again.
-- **Power:** treat the Supermini as USB-powered only. It has an RGB LED on GPIO48 and no low-power pad to cut, so it will not match the FireBeetle's AA battery life in daily deep-sleep mode. The web preview mode (staying awake at http://192.168.4.1/) is the natural fit for it.
+- **Power:** treat the Supermini as USB-powered only. It has an RGB LED on GPIO48 and no low-power pad to cut, so it will not match the FireBeetle's AA battery life in daily deep-sleep mode. The web preview mode (staying awake on home Wi-Fi, at http://&lt;mdns-name&gt;.local/) is the natural fit for it.
 - **Partitions:** the `esp32-s3-devkitc-1` board defaults to an 8 MB partition table, which does not fit a 4 MB Supermini — the bootloader rejects it with `partition 3 invalid - offset 0x340000 size 0x330000 exceeds flash chip size 0x400000` and reboots in a loop. This env sets `board_build.partitions = max_app_4MB.csv` (single app partition, no OTA / spiffs) to fix that. Do not use `default.csv` either: its app slots are only 0x140000 each and this firmware is already about 1.16 MB.
 
 Check your own board's silkscreen first — "Supermini" is a generic third-party format, and flash, PSRAM, LED, and regulator details vary by seller.
@@ -236,10 +241,12 @@ refresh.
   expired or invalid"** — instead of a generic auth failure, and the
   serial log says the key expired or invalid. The display keeps the
   last good image and retries in 1 hour, as with any failed refresh.
-- **Replacing it:** create a new key on Garmin Connect Web, join the
-  `garmin-epd` network, open http://192.168.4.1/setup, paste the new
-  key into the Garmin key field (blank means keep the saved key, so
-  a new value overwrites it), and save. No reflash, no file to edit.
+- **Replacing it:** create a new key on Garmin Connect Web, open
+  the setup page at http://&lt;mdns-name&gt;.local/setup (on your
+  home Wi-Fi, station mode only — 192.168.4.1 is only the
+  setup-mode access point), paste the new key into the Garmin key
+  field (blank means keep the saved key, so a new value overwrites
+  it), and save. No reflash, no file to edit.
 
 Optional check first, on your computer:
 ```bash

@@ -32,15 +32,28 @@
  *
  * Web preview (no e-paper needed):
  *   With WEB_PREVIEW_ENABLED in include/config.h (default on), the ESP32
- *   also starts an open Wi-Fi access point "garmin-epd" at 192.168.4.1
- *   and serves the exact same 800x480 image as a 1-bit BMP at
- *   http://192.168.4.1/ — the page shows it at native size, 1:1 pixels.
+ *   serves the exact same 800x480 image as a 1-bit BMP on your home
+ *   Wi-Fi, in station mode only — no access point, except in setup
+ *   mode (see below). Reach it at http://<mdns-name>.local/ (the
+ *   mDNS name is printed on Serial at boot, e.g. garmin-epd-a1b2,
+ *   unique per device from its chip ID) or at its DHCP IP, also
+ *   printed on Serial. The page shows it at native size, 1:1 pixels.
  *   The drawing code below is shared: drawFrame() draws once to the
  *   e-paper and once to an in-memory GFXcanvas1, so the web image is
  *   pixel-for-pixel what the panel would show. Preview mode stays awake
  *   (no deep sleep) so the page keeps serving — use USB power, not the
  *   3x AA pack, while previewing. Set WEB_PREVIEW_ENABLED to 0 for the
  *   normal battery-powered daily mode.
+ *   Setup mode (no credentials stored yet) is the one exception: the
+ *   device starts an open Wi-Fi access point "garmin-epd" at
+ *   192.168.4.1 and serves the setup page there, because it cannot
+ *   join your home Wi-Fi until you give it the SSID/password.
+ *   STA-only after setup is deliberate: AP+STA mode (AP at
+ *   192.168.4.1 alongside the station) was suspected of interfering
+ *   with the outbound TLS connection to Garmin (HTTP -1 on the token
+ *   exchange, while the same key worked from a PC on the same
+ *   network). Station mode uses only your home router for DNS and
+ *   gateway, like any other client on the network.
  *
  * Everything runs in setup(). loop() is empty in normal mode — the chip
  * deep sleeps. In preview mode loop() serves the web server.
@@ -57,6 +70,7 @@
 #include <time.h>
 #include <math.h>
 #include <WebServer.h>
+#include <ESPmDNS.h>
 #include <Adafruit_GFX.h>
 #include <GxEPD2_BW.h>
 #include <Fonts/FreeSans9pt7b.h>
@@ -146,6 +160,16 @@ static String g_garminKey = "";
 static String g_tzStr = DEFAULT_TIMEZONE_STR;
 static int g_secondRefreshHour = DEFAULT_SECOND_REFRESH_HOUR;
 static bool setupMode = false;  // true when no credentials are stored
+// mDNS name, unique per device: "garmin-epd-" + low 16 bits of the
+// chip ID in hex, e.g. garmin-epd-a1b2. Two devices on the same
+// home Wi-Fi must not share an mDNS name, or neither resolves
+// reliably. Also used as the DHCP hostname.
+static String g_mdnsName = "";
+static String previewBaseUrl() {
+  if (setupMode) return "http://192.168.4.1";
+  if (g_mdnsName.length() > 0) return "http://" + g_mdnsName + ".local";
+  return "http://garmin-epd.local";
+}
 static bool rebootPending = false;
 static unsigned long rebootAt = 0;
 // Web-preview auto-refresh: the scheduled instant (epoch) of the last
@@ -209,9 +233,22 @@ static String fmtMiles(double metres, int decimals = 1) {
 static bool connectWiFi() {
   Serial.print("WiFi: connecting to ");
   Serial.println(g_wifiSsid);
-  // In preview mode keep the access point up alongside the station.
-  if (previewEnabled) WiFi.mode(WIFI_AP_STA);
-  else WiFi.mode(WIFI_STA);
+  // Station mode only — deliberately no AP+STA. The access point
+  // is started only in setup mode (startWebPreview), where there
+  // are no credentials to join with yet. After setup the device
+  // is a plain station on your home Wi-Fi, using only your home
+  // router for DNS and gateway. AP+STA was suspected of
+  // interfering with the outbound TLS connection to Garmin
+  // (token exchange returning HTTP -1, while the same key worked
+  // from a PC on the same network).
+  if (g_mdnsName.length() == 0) {
+    char buf[24];
+    snprintf(buf, sizeof(buf), "garmin-epd-%04x",
+             (unsigned)(ESP.getEfuseMac() & 0xffff));
+    g_mdnsName = String(buf);
+  }
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname(g_mdnsName.c_str());
   WiFi.begin(g_wifiSsid.c_str(), g_wifiPass.c_str());
   unsigned long start = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - start < WIFI_TIMEOUT_MS) {
@@ -226,6 +263,18 @@ static bool connectWiFi() {
   }
   Serial.print("WiFi: connected, IP ");
   Serial.println(WiFi.localIP());
+  // mDNS, so the preview is reachable by name on the home
+  // network: http://<name>.local/ (e.g. garmin-epd-a1b2.local).
+  // Windows usually resolves .local in Chrome; if it does not,
+  // use the DHCP IP printed above.
+  if (MDNS.begin(g_mdnsName.c_str())) {
+    MDNS.addService("http", "tcp", 80);
+    Serial.print("mDNS: http://");
+    Serial.print(g_mdnsName);
+    Serial.println(".local/");
+  } else {
+    Serial.println("mDNS: failed to start — use the DHCP IP above");
+  }
   return true;
 }
 
@@ -792,7 +841,10 @@ static void handleRoot() {
     "<p>Preview mode: the ESP32 stays awake to serve this page. "
     "Use USB power, not the 3x AA pack. "
     "Set WEB_PREVIEW_ENABLED to 0 in include/config.h for normal "
-    "battery-powered daily operation.</p>";
+    "battery-powered daily operation. "
+    "Station mode only (no access point after setup) — this page is at " +
+    previewBaseUrl() + "/ and at http://" +
+    WiFi.localIP().toString() + "/</p>";
   if (lastError.length() > 0) {
     html += "<p>Last update failed: " + htmlEscape(lastError) + ".";
     if (lastError == KEY_EXPIRED_MSG) {
@@ -960,13 +1012,25 @@ static void handleSave() {
   g_wifiSsid = newSsid; g_wifiPass = newPass; g_garminKey = newKey;
   g_tzStr = newTz; g_secondRefreshHour = hour;
   Serial.println("Setup: settings saved.");
+  // After reboot the device is in station mode only, so the
+  // preview is at http://<mdns-name>.local/ (or the DHCP IP
+  // printed on Serial), not at 192.168.4.1 — that address is
+  // only the setup-mode access point. The mDNS name is fixed
+  // per device from its chip ID, so it can be computed here
+  // even before the first station connection.
+  char mdnsBuf[24];
+  snprintf(mdnsBuf, sizeof(mdnsBuf), "garmin-epd-%04x",
+           (unsigned)(ESP.getEfuseMac() & 0xffff));
+  String afterUrl = String("http://") + mdnsBuf + ".local";
   webServer.send(200, "text/html",
     "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
     "<meta http-equiv=\"refresh\" content=\"4; url=/\">"
     "<title>Saved</title></head><body>"
-    "<p>Settings saved. Rebooting — the display will fetch Garmin "
-    "and the preview will be back at "
-    "<a href=\"/\">http://192.168.4.1/</a> in a few seconds.</p>"
+    "<p>Settings saved. Rebooting — the display will fetch Garmin. "
+    "After setup the preview is on your home Wi-Fi only: open "
+    "<a href=\"/\">" + afterUrl + "/</a> "
+    "(or the DHCP IP printed on Serial) in a few seconds. "
+    "192.168.4.1 is only the setup-mode access point.</p>"
     "</body></html>");
   rebootPending = true;
   rebootAt = millis() + 2500;
@@ -992,16 +1056,28 @@ static void handleClear() {
 }
 
 static void startWebPreview() {
+  // Setup mode only: start the open access point, because the
+  // device has no credentials to join the home Wi-Fi yet.
   // ESP32 SoftAP default address is 192.168.4.1; set it explicitly.
-  IPAddress apIP(192, 168, 4, 1);
-  WiFi.mode(WIFI_AP_STA);
-  WiFi.softAPConfig(apIP, apIP, IPAddress(255, 255, 255, 0));
-  WiFi.softAP(WEB_PREVIEW_AP_SSID);
-  Serial.print("Web preview AP: ");
-  Serial.print(WEB_PREVIEW_AP_SSID);
-  Serial.print(" at http://192.168.4.1/ (AP IP ");
-  Serial.print(WiFi.softAPIP());
-  Serial.println(")");
+  if (setupMode) {
+    IPAddress apIP(192, 168, 4, 1);
+    WiFi.mode(WIFI_AP);
+    WiFi.softAPConfig(apIP, apIP, IPAddress(255, 255, 255, 0));
+    WiFi.softAP(WEB_PREVIEW_AP_SSID);
+    Serial.print("Web setup AP: ");
+    Serial.print(WEB_PREVIEW_AP_SSID);
+    Serial.print(" at http://192.168.4.1/ (AP IP ");
+    Serial.print(WiFi.softAPIP());
+    Serial.println(")");
+  } else {
+    // Normal preview: station mode only, no access point.
+    // The server binds to all interfaces, so once connectWiFi()
+    // joins the home Wi-Fi it serves on the station IP and on
+    // the mDNS name (started in connectWiFi()).
+    Serial.println("Web preview: station mode only (no AP) — "
+                   "reachable at http://<mdns-name>.local/ or the DHCP IP, "
+                   "printed once Wi-Fi connects.");
+  }
   webServer.on("/", HTTP_GET, handleRoot);
   webServer.on("/display.bmp", HTTP_GET, handleBmp);
   webServer.on("/refresh", HTTP_GET, handleRefresh);
@@ -1121,7 +1197,11 @@ void setup() {
 
   Serial.println("Display updated");
   if (previewEnabled) {
-    Serial.println("Web preview running at http://192.168.4.1/ — staying awake, no deep sleep.");
+    Serial.print("Web preview running at ");
+    Serial.print(previewBaseUrl());
+    Serial.print("/ and http://");
+    Serial.print(WiFi.localIP());
+    Serial.println("/ — station mode only, no AP, staying awake, no deep sleep.");
     Serial.println("Preview auto-refreshes at midnight and at the configured second hour.");
     return;  // loop() serves the web server
   }
