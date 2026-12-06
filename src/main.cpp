@@ -147,6 +147,9 @@ static WeekStats stats;
 // least one activity started that day. Filled in fetchWeek() from
 // the month's activities, drawn as a dot in drawCalendar().
 static bool activityDays[32] = {false};
+// Year-to-date total distance (metres), all sports, Jan 1 to today.
+// -1 means the /ytd call has not succeeded yet; the row shows "--".
+static double g_ytdDistanceM = -1;
 static String lastError = "";
 
 // Distinct error shown when the Garmin key is expired or invalid
@@ -527,6 +530,43 @@ static bool fetchWeek() {
   return true;
 }
 
+// YTD total from the Worker (GET /ytd, year defaults to this year).
+// The Worker pages through Jan 1 to today and sums the distance
+// server-side; the ESP32 only parses one small number. Non-fatal:
+// if it fails (e.g. the Worker has not been redeployed with /ytd
+// yet), the row shows "--" and the week data still stands.
+static void fetchYtd() {
+  String base = g_workerUrl;
+  base.trim();
+  if (base.endsWith("/activities")) base.remove(base.length() - 11);
+  if (base.endsWith("/")) base.remove(base.length() - 1);
+  String url = base + "/ytd";
+  WiFiClientSecure client;
+  client.setInsecure();
+  client.setTimeout(HTTP_TIMEOUT_MS / 1000);
+  HTTPClient http;
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  http.begin(client, url);
+  http.addHeader("X-Relay-Token", g_relayToken);
+  http.addHeader("Accept", "application/json");
+  unsigned long t0 = millis();
+  int code = http.GET();
+  Serial.printf("Worker YTD: HTTP %d in %lu ms, error: %s\n",
+                code, millis() - t0, http.errorToString(code).c_str());
+  if (code != 200) { http.end(); return; }
+  String payload = http.getString();
+  http.end();
+  JsonDocument filter;
+  filter["ytdDistanceM"] = true;
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, payload, DeserializationOption::Filter(filter));
+  if (err) { Serial.printf("YTD parse failed: %s\n", err.c_str()); return; }
+  if (!doc["ytdDistanceM"].isNull()) {
+    g_ytdDistanceM = doc["ytdDistanceM"].as<double>();
+    Serial.printf("YTD distance: %.1f m\n", g_ytdDistanceM);
+  }
+}
+
 // One full data update: Wi-Fi + NTP + Worker relay. Stats are reset
 // first so a /refresh does not double-count the week.
 static bool updateData() {
@@ -534,6 +574,7 @@ static bool updateData() {
   lastError = "";
   bool ok = connectWiFi() && syncTime();
   if (ok) ok = fetchWeek();
+  if (ok) fetchYtd();  // non-fatal: week data stands without it
   return ok;
 }
 
@@ -755,12 +796,13 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
     gfx.getTextBounds(value, 0, 0, &bx, &by, &bw, &bh);
     gfx.setCursor(x + w - 18 - bw, cy + 16);
     gfx.print(value);
-    cy += 26;
+    cy += 24;
   };
   row2("Total Distance", fmtMiles(stats.totalDistanceM));
   row2("Total Time", fmtHours(stats.totalMovingSec));
   char elevBuf[24]; snprintf(elevBuf, sizeof(elevBuf), "%d ft", (int)toFeet(stats.totalElevationM));
   row2("Elevation", String(elevBuf));
+  row2("YTD Distance", g_ytdDistanceM >= 0 ? fmtMiles(g_ytdDistanceM) : "--");
 
   // Upper line 2px higher, so the space above the letters matches
   // the space below them.
@@ -780,8 +822,10 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
   // ("Max Powe500 W") because the label itself was wider than the
   // gap to the value. Stacked, a value has the full cell width.
   int halfW = (w - 36) / 2;
-  // Rows are 52px: label at +16, value at +40, so the label/value
-  // pair sits centred in the row instead of crowding the top.
+  // Rows are 46px now (was 52): the extra stats row is paid for
+  // here and in the 24px stats rows above, so the donut and legend
+  // below still fit. Label at +16, value at +40, so the pair
+  // still sits centred in the row.
   auto cycleCell = [&](int cellX, const char* label, const String &value) {
     gfx.setFont(&FreeSans9pt7b);
     gfx.setCursor(cellX, cy + 16);
@@ -794,13 +838,13 @@ static void drawStatsAndPie(Adafruit_GFX &gfx, int x, int y, int w, int h) {
             stats.hasPower || stats.maxWatts > 0 ? String(stats.maxWatts) + " W" : "--");
   cycleCell(cx + halfW, "Zone 2 Time",
             stats.z2Sec > 0 ? fmtHours1dp(stats.z2Sec) : "--");
-  cy += 52;
+  cy += 46;
   cycleCell(cx, "Avg Power",
             stats.rideAvgWattsSec > 0
               ? String((int)(stats.rideAvgWattsSum / stats.rideAvgWattsSec)) + " W" : "--");
   cycleCell(cx + halfW, "Longest Ride",
             stats.longestRideM > 0 ? fmtMiles(stats.longestRideM) : "--");
-  cy += 52;
+  cy += 46;
 
   // Upper line 2px higher, same as Cycling.
   gfx.drawLine(cx, cy - 2, x + w - 18, cy - 2, GxEPD_BLACK);

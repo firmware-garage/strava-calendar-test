@@ -37,10 +37,21 @@ TLS 1.2.
    ```
    curl https://garmin-epd-relay.<your-subdomain>.workers.dev/health
    curl -H "X-Relay-Token: <your-relay-token>" "https://garmin-epd-relay.<your-subdomain>.workers.dev/activities?startDate=2026-11-29&endDate=2026-12-04"
+   curl -H "X-Relay-Token: <your-relay-token>" "https://garmin-epd-relay.<your-subdomain>.workers.dev/ytd"
    ```
    `/health` should return `{"ok":true}`. The activities call
    should return a JSON array (empty `[]` if no activities in
-   that week — that is a valid answer).
+   that week — that is a valid answer). `/ytd` returns
+   `{"year":2026,"ytdDistanceM":...,"ytdCount":...}` — the summed
+   distance of every activity from Jan 1 to today, all sports.
+
+## Redeploying after a code change
+
+Only `worker/src/index.js` changes. Redeploy the same way you
+deployed the first time — dashboard "Edit code", paste the new
+file, Deploy — or `npx wrangler deploy` from this folder. A
+redeploy does **not** clear the secrets; `GARMIN_API_KEY` and
+`RELAY_TOKEN` stay set, and the ESP32 setup page needs no change.
 5. On the ESP32 setup page, enter:
    - **Worker URL:** the full `/activities` URL, e.g.
      `https://garmin-epd-relay.<your-subdomain>.workers.dev/activities`

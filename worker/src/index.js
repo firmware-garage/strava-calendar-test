@@ -24,6 +24,12 @@
 //     — requires X-Relay-Token. Returns Garmin's
 //     SummarizedActivityDTO array as-is, so the ESP32 parses it
 //     exactly as it used to parse Garmin's own response.
+//   GET /ytd?year=YYYY — requires X-Relay-Token. Returns
+//     {"year", "ytdDistanceM", "ytdCount"}: the summed distance
+//     (metres) of every activity from Jan 1 to today. Garmin only
+//     returns 50 activities per call, so a full year is paged
+//     through here and summed on the Worker — the ESP32 only ever
+//     receives one small number, never a year of activities.
 //
 // Secrets (set with `wrangler secret put <NAME>`):
 //   GARMIN_API_KEY — Personal API key from Garmin Connect Web.
@@ -56,7 +62,7 @@ export default {
       return json({ ok: true });
     }
 
-    if (request.method !== "GET" || url.pathname !== "/activities") {
+    if (request.method !== "GET" || (url.pathname !== "/activities" && url.pathname !== "/ytd")) {
       return json({ error: "not found" }, 404);
     }
 
@@ -65,12 +71,6 @@ export default {
     }
     if (!env.GARMIN_API_KEY) {
       return json({ error: "garmin key not configured" }, 500);
-    }
-
-    const startDate = url.searchParams.get("startDate");
-    const endDate = url.searchParams.get("endDate");
-    if (!isDate(startDate) || !isDate(endDate)) {
-      return json({ error: "startDate and endDate (YYYY-MM-DD) are required" }, 400);
     }
 
     // 1. Exchange the key for a 24-hour token (plain text, not JSON).
@@ -93,7 +93,56 @@ export default {
       return json({ error: "garmin token empty" }, 502);
     }
 
-    // 2. Activity search, Sunday through today, one page.
+    // 2a. /ytd: page through Jan 1 to today and sum the distance.
+    // All sports, all activities — the caller asked for the total
+    // mileage sum, not one sport. Pages are 50 at a time; the loop
+    // stops on a short page (or an empty one).
+    if (url.pathname === "/ytd") {
+      const now = new Date();
+      const year = parseInt(url.searchParams.get("year") || now.getUTCFullYear(), 10);
+      if (!year || year < 2000 || year > 2100) {
+        return json({ error: "year (YYYY) is required" }, 400);
+      }
+      const today = now.toISOString().slice(0, 10);
+      const startDate = `${year}-01-01`;
+      let ytdDistanceM = 0;
+      let ytdCount = 0;
+      let start = 0;
+      for (;;) {
+        const pageRes = await fetch(
+          `${ACTIVITIES_URL}?startDate=${startDate}&endDate=${today}&start=${start}&limit=50`,
+          {
+            headers: {
+              Authorization: `Bearer ${token}`,
+              Accept: "application/json",
+            },
+          },
+        );
+        if (!pageRes.ok) {
+          return json(
+            { error: "garmin activities failed", status: pageRes.status },
+            pageRes.status === 401 || pageRes.status === 403 ? 401 : 502,
+          );
+        }
+        const page = await pageRes.json();
+        for (const a of page) {
+          if (typeof a.distance === "number") ytdDistanceM += a.distance;
+          ytdCount++;
+        }
+        if (page.length < 50) break;
+        start += 50;
+      }
+      return json({ year, ytdDistanceM, ytdCount });
+    }
+
+    // 2b. /activities: one page, Sunday through today, passed
+    // through unchanged.
+    const startDate = url.searchParams.get("startDate");
+    const endDate = url.searchParams.get("endDate");
+    if (!isDate(startDate) || !isDate(endDate)) {
+      return json({ error: "startDate and endDate (YYYY-MM-DD) are required" }, 400);
+    }
+
     const activitiesRes = await fetch(
       `${ACTIVITIES_URL}?startDate=${startDate}&endDate=${endDate}&start=0&limit=50`,
       {
